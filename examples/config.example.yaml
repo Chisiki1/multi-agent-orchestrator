@@ -13,7 +13,7 @@ seats:
     adapter: cli-agent-c
     permission_mode: fixed-by-orchestrator
   reviewer:             # レビュー席: 新しい文脈で判定する
-    adapter: cli-agent-b
+    adapter: cli-agent-d
     fresh_context: true
 
 # 段の配線
@@ -28,10 +28,10 @@ stages:
     packages_enabled: true # 作業包みの層ごとの並列
     lock_scope: session    # ロックはプロセス全体ではなくセッション単位
 
-# 段計画が変えてよいもの（関門と証拠の水準は変えられない）
-stage_plan:
+# 計画が変えてよいもの（関門と証拠の水準は変えられない）
+plan_variability:
   variable: [stage_mode, producer_seat, research_depth, parallel_width]
-  research_depth: [none, check, survey, deep]
+  research_depth_levels: [0, 1, 2, 3]
 
 # 自己改善
 self_improvement:
