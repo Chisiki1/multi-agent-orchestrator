@@ -1,0 +1,54 @@
+# 設定例（一般化した架空の例です。実在の環境の値ではありません）
+# マルチエージェントオーケストレーターの配線と席の割り当ての例。
+
+# 席の割り当て: 役割名で書き、実装（adapter）は差し替え可能にする
+seats:
+  organizer:            # 整理席: 計画・走査・束ね
+    adapter: cli-agent-a
+    permission_mode: fixed-by-orchestrator
+  designer:             # 設計席: 設計・受け入れテスト・教訓の起案
+    adapter: cli-agent-b
+    permission_mode: fixed-by-orchestrator
+  implementer:          # 実装席: 成果物の実装
+    adapter: cli-agent-c
+    permission_mode: fixed-by-orchestrator
+  reviewer:             # レビュー席: 新しい文脈で判定する
+    adapter: cli-agent-b
+    fresh_context: true
+
+# 段の配線
+stages:
+  remand:
+    mode: fingerprint      # 差し戻しは失敗の指紋で持ち主へ返す
+    fixed_count_limit: null  # 固定回数の上限は置かない
+  approval:
+    required_for: [external_send, payment, irreversible_operation]
+    approver: human        # 承認者は人だけ
+  parallel:
+    packages_enabled: true # 作業包みの層ごとの並列
+    lock_scope: session    # ロックはプロセス全体ではなくセッション単位
+
+# 段計画が変えてよいもの（関門と証拠の水準は変えられない）
+stage_plan:
+  variable: [stage_mode, producer_seat, research_depth, parallel_width]
+  research_depth: [none, check, survey, deep]
+
+# 自己改善
+self_improvement:
+  capture: append_only       # 捕捉層は追記専用
+  proposal_queue: durable    # 起案は遅延キューへ。閉鎖をブロックしない
+  promotion: evidence_only   # 昇格は裏付け（再発または決定的な検証）でのみ
+  retire_by_age: false       # 時間経過を退役の根拠にしない
+
+# 死活判定
+liveness:
+  mode: progress             # 前進の実測で判定する
+  fixed_timeout_seconds: null
+  signals: [output_update, artifact_update, cpu_activity]
+
+# 更新規律
+updates:
+  pin_versions: true
+  auto_update: false
+  telemetry: off
+  require_diff_audit: true   # 差分監査を通してから手動で上げる
