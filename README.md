@@ -1,83 +1,100 @@
-# マルチエージェントオーケストレーター設計（multi-agent-orchestrator）
+# Multi-Agent Orchestrator (multi-agent-orchestrator)
 
-役割分担・差し戻し・承認・自己改善を、規約ではなく機械的な関門で強制するマルチエージェントオーケストレーターの設計
+Design of a multi-agent orchestrator that enforces role division, remands, approval, and self-improvement through mechanical gates rather than conventions
 
-複数の LLM エージェントに役割を持たせ、1つの作業単位を「受付 → 整理 → 設計 → 実装 → 検証 → 閉鎖」の段の連なりとして最後まで運ぶための、オーケストレーターの設計文書集です。
+**English** | [日本語](README.ja.md)
 
-中心にある考え方は次の3つです。
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
+[![CI](https://github.com/Chisiki1/multi-agent-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/Chisiki1/multi-agent-orchestrator/actions/workflows/ci.yml)
 
-- **役割で分け、構造でつなぐ。** 設計・実装・整理・判定を別々の席（エージェント）に割り当て、席の間の流れ・差し戻し・異議・承認をグラフの構造として定義します。次の一手は、構造が決めます。
-- **決定的にできることはコードでやる。** 数える・照合する・形式を検証することは LLM に任せず、決定的な処理として実装します。席の仕事は、意図・意味・十分性の解釈が要るものだけに絞ります。
-- **学びは出口で捕まえ、証拠で昇格させる。** 単位の閉鎖時に学びを捕捉し、裏付けのあるものだけを次の単位へ配布します。自己改善は閉鎖の条件として組み込まれています。
+This is a set of design documents and a reference implementation for an orchestrator that assigns roles to multiple LLM agents and carries one unit of work through a chain of stages — intake, organization, design, implementation, verification, closure — to completion.
 
-## 特徴
+Three ideas sit at the center:
 
-- **閉鎖の関門**: 作業単位の閉鎖は、結果・検証の証跡・蒸留（学びの捕捉）・判定が揃ったときにだけ成立します。不足があれば機械的な照合が弾き、単位は開いたまま残ります。守るかどうかは、関門の構造が決めます。（[グラフ設計](docs/graph-design.md)「段の構成」、[自己改善](docs/self-improvement.md)「発火点」「接続の完全性」）
-- **差し戻しと異議の配線**: 席同士の差し戻し、実装席からの異議、承認のための停止は、グラフの辺と割り込みとして定義されます。差し戻しは理由分類と失敗の指紋つきで持ち主へ返り、異議が上がれば裁定が戻るまで実行は止まります。（[グラフ設計](docs/graph-design.md)「辺と差し戻し」「異議と承認（割り込み）」）
-- **自己改善の組み込み**: 学びの捕捉・起案・判定・配布は、単位の閉鎖処理の中に部品として組み込まれています。捕捉は差し戻しや段の受け渡しの時点で自動で起き、判定は閉鎖時に必須の棚卸しとして回ります。外付けの運用努力に依存しない形です。（[自己改善](docs/self-improvement.md)「発火点」「接続の完全性」）
-- **死活の判定**: 席と単位の死活は、2つの入力で判定します。記録された所有プロセスが存在するか、そしてチェックポイントの更新・出力・ファイルの変化といった前進の証跡が残っているかです。証跡が止まった席と単位は回収の対象になり、チェックポイントから再開します。（[運用](docs/operations.md)「死活判定: 前進の実測で見る」）
-- **席の差し替え可能性**: 席はアダプタのインターフェース（起動・入出力・能力の申告）で定義され、座るエージェント実装を取り替えられます。設計は特定のモデルや製品に依存しません。（[席と役割分担](docs/seats-and-roles.md)「席アダプタのインターフェース」）
-- **更新の規律**: 依存の版は監査を通したものに固定し、更新は差分監査（テレメトリ・認証情報へのアクセス・権限・互換性）を通してから手動で行います。テレメトリは常時オフです。（[更新規律](docs/update-policy.md)「規律」「差分監査」）
+- **Divide by role, connect by structure.** Design, implementation, organization, and judgment are assigned to separate seats (agents). Flow, remands, dissent, and approval between seats are defined as graph structure. The next step is decided by the structure, not by how the conversation happens to go.
+- **Do deterministically whatever can be done deterministically.** Counting, collation, and format validation are implemented as code, not delegated to an LLM. A seat's work is limited to what requires interpreting intent, meaning, and sufficiency.
+- **Capture learning at the exit, promote it only with evidence.** Learning is captured when a unit closes, and only corroborated items are distributed to later units. Self-improvement is built in as a condition of closure.
 
-## 全体像
+## Quickstart
 
-作業は「単位」を1件のまとまりとして扱います。単位は段（グラフのノード）の連なりを進み、各段は席（役割を担うエージェント）が担当します。検証で不合格になれば差し戻しの辺が担当段へ返し、外部送信・課金・不可逆操作の前では承認の割り込みが実行を止めます。最後の閉鎖は関門になっていて、結果・証跡・蒸留・判定が揃った単位だけがここを通ります。
+Requires Python 3.12+. The reference implementation runs end to end with mock seats — no external service is required.
+
+```bash
+pip install -r requirements.txt
+python examples/selftest.py     # protocol-level checks
+python examples/minimal_run.py  # a full unit cycle with mock seats
+```
+
+## Key Features
+
+- **The closure gate**: A unit closes only when its result, verification evidence, distillation (captured learning), and judgments are all in place. If anything is missing, mechanical collation rejects the closure and the unit stays open. Compliance is decided by the structure of the gate, not by each seat's attentiveness. (See [Graph design](docs/graph-design.en.md), "Stage composition", and [Self-improvement](docs/self-improvement.en.md), "Firing points" and "Wiring completeness")
+- **Remands and dissent as wiring**: Remands between seats, dissent from the implementation seat, and stops for approval are defined as graph edges and interrupts. A remand returns to its owner with a reason classification and a failure fingerprint; when dissent is raised, execution halts until an adjudication returns. (See [Graph design](docs/graph-design.en.md), "Edges and remands" and "Dissent and approval (interrupts)")
+- **Self-improvement built in**: Capture, proposal, judgment, and distribution of learning are components inside the unit's closure process. Capture fires automatically at remands and stage handoffs, and judgment runs as a mandatory inventory at closure — the loop does not depend on operational effort bolted on afterwards. (See [Self-improvement](docs/self-improvement.en.md), "Firing points" and "Wiring completeness")
+- **Liveness from two inputs**: Whether a seat or a unit is dead is judged from two inputs: whether its recorded owner process still exists, and whether progress evidence — checkpoint updates, output, file changes — is still being left behind. A seat or unit whose evidence has stopped is recovered and resumed from its checkpoint. (See [Operations](docs/operations.en.md), "Liveness judgment: by measured progress")
+- **Replaceable seats**: A seat is defined by an adapter interface (startup, input/output, capability declaration), and the agent implementation sitting in it can be swapped. The design does not depend on a specific model or product. (See [Seats and role division](docs/seats-and-roles.en.md), "The seat adapter interface")
+- **Update discipline**: Dependency versions are pinned to audited ones, and upgrades happen manually, only after a diff audit (telemetry, access to credentials, permissions, compatibility). Telemetry stays off at all times. (See [Update policy](docs/update-policy.en.md), "Discipline" and "Diff audit")
+
+## Overview
+
+Work is handled in **units**, each a single bundle of work. A unit advances through **stages** (nodes of the graph), and each stage is owned by a **seat** — an agent carrying a role. When verification rejects an artifact, a remand edge returns it to the responsible stage; before external sending, charges, or irreversible operations, an approval interrupt halts execution. The final closure is a gate: only a unit whose result, evidence, distillation, and judgments are complete passes through it.
 
 ```mermaid
 flowchart LR
-    A[受付] --> B[整理]
-    B --> C[設計]
-    C --> D[実装]
-    D --> E[検証<br/>決定的チェック]
-    E --> F[レビュー]
-    F -->|合格| G[最終照合]
-    F -->|差し戻し: 理由分類つき| D
-    F -->|テスト自体の誤り| C
-    G --> H{承認が必要な操作か}
-    H -->|はい| I[承認<br/>割り込みで停止]
-    I -->|承認| J[送信]
-    H -->|いいえ| J
-    J --> K[閉鎖<br/>関門: 結果・証跡・蒸留・判定]
-    K --> L[報告]
-    D -.->|異議| M[裁定<br/>割り込みで停止]
-    M -.->|裁定を状態へ戻す| D
+    A[Intake] --> B[Organization]
+    B --> C[Design]
+    C --> D[Implementation]
+    D --> E[Verification<br/>deterministic checks]
+    E --> F[Review]
+    F -->|pass| G[Final collation]
+    F -->|remand: with reason classification| D
+    F -->|error in the tests themselves| C
+    G --> H{Approval required?}
+    H -->|yes| I[Approval<br/>halted by interrupt]
+    I -->|approved| J[Sending]
+    H -->|no| J
+    J --> K[Closure<br/>gate: result, evidence, distillation, judgments]
+    K --> L[Report]
+    D -.->|dissent| M[Adjudication<br/>halted by interrupt]
+    M -.->|adjudication returns to state| D
 ```
 
-この設計は、状態・ノード・条件分岐・割り込みを持つグラフ実行フレームワーク（例: LangGraph）の上に構築することを想定しています。状態遷移図を含む詳細は [グラフ設計](docs/graph-design.md) にあります。
+The design assumes a graph execution framework that provides state, nodes, conditional edges, and interrupts (e.g. LangGraph). Details, including the state transition diagram, are in [Graph design](docs/graph-design.en.md).
 
-## 文書一覧
+## Documents
 
-| 文書 | 扱う内容 |
+| Document | What it covers |
 |---|---|
-| [グラフ設計](docs/graph-design.md) | 状態の持ち方、段の構成、辺と差し戻し、異議と承認の割り込み、チェックポイントと再開、状態遷移図 |
-| [席と役割分担](docs/seats-and-roles.md) | 役割の分け方と席の一覧、席アダプタのインターフェース、申し送りと材料要求の受け渡し、成果物の宣言 |
-| [自己改善](docs/self-improvement.md) | 学びの捕捉・起案・判定（6動詞）・配布の仕組み、発火点、代謝の設計、接続の完全性 |
-| [更新規律](docs/update-policy.md) | 依存の版の固定、差分監査の観点と手順、テレメトリの方針 |
-| [運用](docs/operations.md) | 死活判定（前進の実測）、費用と資源の計測、報告の形 |
-| [設定例](examples/config.example.yaml) | 設定の全体像を示す、一般化した架空の例 |
+| [Graph design](docs/graph-design.en.md) | How state is held, stage composition, edges and remands, dissent and approval interrupts, checkpoints and resume, the state transition diagram |
+| [Seats and role division](docs/seats-and-roles.en.md) | How roles are divided, the seat roster, the seat adapter interface, handoffs and material requests, artifact declarations |
+| [Self-improvement](docs/self-improvement.en.md) | How learning is captured, proposed, judged (six verbs), and distributed; firing points, metabolism design, wiring completeness |
+| [Update policy](docs/update-policy.en.md) | Version pinning, diff audit viewpoints and procedure, the telemetry policy |
+| [Operations](docs/operations.en.md) | Liveness judgment (measured progress), cost and resource measurement, the form of reports |
+| [Configuration example](examples/config.example.yaml) | A generalized, fictional example showing the overall shape of the configuration |
 
-## コード
+## Code
 
-設計に対応する参照実装が `src/` にあります。モックの席で最後まで動くため、外部サービスなしで試せます。
+The reference implementation lives in `src/` and runs end to end with mock seats — no external service is required:
 
-- `src/config.py` — 環境ごとに変わる値（ディレクトリ、席のコマンド、語彙、承認マーカー）を全て設定として分離
-- `src/graph.py` — 単位のグラフ本体: 段、検証、差し戻しのルーティング、承認と裁定の割り込み、チェックポイントからの再開
-- `src/flow.py` — 段の計画と台帳、再利用の検証、失敗の指紋とルーティング
-- `src/seats.py` — 席のインターフェース: モック席、汎用のコマンド席、ACPアダプタの例
-- `src/self_improvement.py` / `src/proposer.py` / `src/live_wiring.py` — 自己改善の循環（捕捉 → 起案 → 検証 → 反映）と、単位の閉鎖への組み込み
-- `src/playbook.py` — プレイブックの選択と注入
-- `src/interrupts.py` / `src/liveness.py` / `src/agent_server.py` — 人が止めるための配線、前進実測による死活判定と回収、ACPエージェントサーバー
-- `src/runner.py` — 実行メタデータと小さなCLIドライバ
+- `src/config.py` — every environment-specific value (directories, seat commands, vocabularies, approval markers) as configuration.
+- `src/graph.py` — the unit graph: stages, verification, rejection routing, approval/adjudication interrupts, checkpointed resume.
+- `src/flow.py` — stage plans, the stage ledger and reuse verification, failure fingerprinting and routing, split tests.
+- `src/seats.py` — the seat interface: mock seats, a generic command seat, and an ACP adapter example.
+- `src/self_improvement.py`, `src/proposer.py`, `src/live_wiring.py` — the self-improvement loop (capture → propose → validate → apply) and its wiring into unit closure.
+- `src/playbook.py` — playbook selection and injection.
+- `src/interrupts.py`, `src/liveness.py`, `src/agent_server.py` — the human-stop plumbing, progress-based liveness and recovery, and an ACP agent server.
+- `src/runner.py` — run metadata and a small CLI driver.
 
-試し方（要 Python 3.12+ と `pip install -r requirements.txt`）:
+See the Quickstart above for how to run the examples.
 
-    python examples/selftest.py     # プロトコル水準のチェック
-    python examples/minimal_run.py  # モック席で単位が1周する実行例
+## Status
 
-## 状態
+This repository contains the design documents and the reference implementation, with every environment-specific value separated into configuration.
 
-設計文書と参照実装を収録しています。参照実装では、環境ごとに変わる値を全て設定へ分離しています。
+## Contributing
 
-## ライセンス
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report issues, propose changes, set up a development environment, and run the checks.
 
-MIT License（[LICENSE](LICENSE)）。
+## License
+
+MIT License (see [LICENSE](LICENSE)).

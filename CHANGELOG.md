@@ -1,5 +1,14 @@
 # 変更履歴
 
+## 0.3.0
+
+- 英語をデフォルト化: README.md を英語版とし、日本語版は README.ja.md へ。README.en.md は廃止
+- docs 5本の英語版（docs/*.en.md）を追加し、日英で見出し構成を一致させた
+- README にバッジ、クイックスタート、Contributing へのリンクを追加
+- CI（GitHub Actions: selftest と minimal_run の実行）を追加
+- CONTRIBUTING.md / CONTRIBUTING.ja.md と CHANGELOG.en.md を追加
+- requirements.txt に langgraph-checkpoint-sqlite を追加（参照実装が使うチェックポイント保存のため。クイックスタートとCIがこのファイルだけで通るようになった）
+
 ## 0.2.0
 
 - 参照実装を追加: 実物のオーケストレーター実装（約10,200行）を母集団に、機構を保ったまま一般化した12モジュールを `src/` に収録。環境固有の値は全て設定へ分離し、席はインターフェース＋モック実装にした
