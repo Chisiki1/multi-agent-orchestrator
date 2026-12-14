@@ -13,8 +13,9 @@ Design rules that this module enforces mechanically:
   references that resolve to real files with matching sha256, or an explicit
   ``{"none": true, "reason": ...}`` marker. An invalid handoff closes the
   unit instead of letting unverified context flow downstream.
-* Failures are classified into a fixed category set (:data:`REASON_CATEGORIES`
-  in :mod:`flow`); unmapped classes raise instead of being silently bucketed.
+* Failures are classified into a fixed category set (:data:`REASON_CATEGORIES`,
+  defined in this module); unmapped classes raise instead of being
+  silently bucketed.
   Routing uses failure fingerprints: the same failure goes back to its owner
   stage once, then escalates one rung up the ladder, and a second escalation
   of the same category opens an adjudication interrupt.
@@ -402,11 +403,12 @@ def normalize_feedback(raw, reason: str, summary: str) -> dict:
     what_default = f"{reason}: {summary}".strip(": ") or "the rejected difference"
     defaults = {
         "what": what_default,
-        "why": "the acceptance conditions of the specification are not met",
-        "fix": "revise the implementation and the tests along the findings",
-        "example_good": "a minimal implementation and tests that meet the "
-                        "acceptance conditions",
-        "example_bad": "the implementation and tests with the findings left in",
+        "why": "the result does not satisfy the stage's acceptance criteria",
+        "fix": "address each finding, then update the implementation "
+               "and its tests",
+        "example_good": "a small change that satisfies every acceptance "
+                        "criterion, with tests",
+        "example_bad": "a change that leaves the findings unaddressed",
     }
     return {k: ((str(raw.get(k) or "").strip() or defaults[k])[:400])
             for k in FEEDBACK_KEYS}
@@ -438,7 +440,7 @@ def ruling_state_update(s: dict, resolved: dict) -> dict:
         "why": ruling_text,
         "fix": ruling_text,
         "example_good": objection.get("requested_ruling") or "",
-        "example_bad": "regenerating the tests unchanged, ignoring the ruling",
+        "example_bad": "reissuing the same tests without applying the ruling",
     }
     rejection = {
         "reason_category": "test_defect",
@@ -993,23 +995,23 @@ class Orchestrator:
     """
 
     def __init__(self, run: Path, order_path: Path, order_text: str,
-                 cleanup_stale: bool = False, selfimprove: bool = True,
+                 cleanup_stale: bool = False, improvement: bool = True,
                  acceptance_stage: bool = False, mock_handler=None) -> None:
         self.mock_handler = mock_handler
         self.cfg = get_config()
         self.run = Path(run)
         self.order_path = Path(order_path)
         self.order_text = order_text
-        self.selfimprove = selfimprove
+        self.improvement = improvement
         self.acceptance_stage = acceptance_stage
         self.art = self.run / "artifacts"
         self.art.mkdir(parents=True, exist_ok=True)
         self.trans = self.run / "transcripts"
         self.trans.mkdir(parents=True, exist_ok=True)
-        self.perm_path = self.run / "permissions.jsonl"
-        self.events_path = self.run / "stage-events.jsonl"
-        self.inv_path = self.run / "invocations.jsonl"
-        self.pid_log = self.run / "seat-pids.jsonl"
+        self.perm_path = self.run / "permission-log.jsonl"
+        self.events_path = self.run / "stage-timeline.jsonl"
+        self.inv_path = self.run / "seat-calls.jsonl"
+        self.pid_log = self.run / "seat-processes.jsonl"
         try:
             self.run_id = json.loads((self.run / "run.json").read_text())["run_id"]
         except Exception:  # noqa: BLE001
@@ -1017,7 +1019,7 @@ class Orchestrator:
         self.invocations: list[dict] = []
         self.playbook_path = Path(os.environ.get(
             "ORCHESTRATOR_PLAYBOOK",
-            str(self.cfg.base_dir / "improvements" / "lesson-registry.json")))
+            str(self.cfg.base_dir / "rule-registry.json")))
         self.unit_type_override = os.environ.get("ORCHESTRATOR_UNIT_TYPE", "")
         if cleanup_stale:
             import liveness
@@ -1085,7 +1087,7 @@ class Orchestrator:
                                 res.get("seconds") or 0.0, tokens, reason)
 
     def _stage_ledger(self) -> StageLedger:
-        return StageLedger(self.run / "stage-ledger.jsonl")
+        return StageLedger(self.run / "stage-journal.jsonl")
 
     def _accept_artifacts(self, s: GState, decl: dict | None) -> None:
         """Record an accepted pass so later units can reuse verified outputs.
@@ -1291,7 +1293,7 @@ class Orchestrator:
                         out["escalated_category"] = last_cat
             except (ValueError, TypeError) as e:
                 log(f"{s.get('thread', '?')}/postprocess: route_failure skipped: {e}")
-        if self.selfimprove:
+        if self.improvement:
             try:
                 uid = s.get("unit_id")
                 for r in new:
@@ -1304,7 +1306,7 @@ class Orchestrator:
                     and out["adjudication"].get("status") == "pending"):
                 out["adjudication"] = {
                     "status": "pending", "trigger": "recurrence",
-                    "category": escalated, "id": "ADJ-" + uuid.uuid4().hex[:12],
+                    "category": escalated, "id": "RUL-" + uuid.uuid4().hex[:12],
                 }
         return out
 
@@ -1316,7 +1318,7 @@ class Orchestrator:
         entries = select_for_unit(self.playbook_path, unit_type, order_text,
                                   limit=3, stage=stage)
         provisional = []
-        if self.selfimprove:
+        if self.improvement:
             try:
                 provisional = live_wiring.provisional_lessons(s.get("unit_id"))
             except Exception as e:  # noqa: BLE001
@@ -1330,7 +1332,7 @@ class Orchestrator:
                           entries: list[dict], provisional: list[dict]) -> None:
         if not self.playbook_path.exists() and not provisional:
             return
-        path = self.run / "injected_lessons.json"
+        path = self.run / "injected_rules.json"
         try:
             prev = json.loads(path.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
@@ -1378,7 +1380,7 @@ class Orchestrator:
 
     # ---- shared node helpers --------------------------------------------------
     def _seat_capabilities(self) -> dict:
-        caps_path = self.cfg.base_dir / "seat-capabilities.json"
+        caps_path = self.cfg.base_dir / "capability-registry.json"
         if caps_path.is_file():
             try:
                 return flow.load_seat_capabilities(caps_path)
@@ -1394,10 +1396,10 @@ class Orchestrator:
         prompt = flow.delegated_lookup_prompt(
             stage=stage, depth=delegation.get("depth") or "standard",
             targets=targets, order_path=str(self.order_path),
-            out_path=str(d / "lookups.json"))
+            out_path=str(d / "lookup-records.json"))
         self._seat_call(thread, stage, rnd, d, prompt, self._timeout(stage),
                         seat=owner)
-        return flow.parse_delegated_lookups(d / "lookups.json", seat=owner,
+        return flow.parse_delegated_lookups(d / "lookup-records.json", seat=owner,
                                             targets=targets)
 
     def _run_stage(self, s: GState, stage: str, rnd: int, d: Path, call_seat):
@@ -1520,7 +1522,7 @@ class Orchestrator:
 
     def organize(self, s: GState) -> dict:
         thread = s["thread"]
-        if self.selfimprove:
+        if self.improvement:
             try:
                 live_wiring.kick_drain()
             except Exception as e:  # noqa: BLE001 - recovery must not block organize
@@ -2095,7 +2097,7 @@ class Orchestrator:
         classes = flow.list_test_classes(impl_dir, module=module)
         summary = flow.run_split_tests(
             impl_dir, module=module,
-            ledger_path=self.run / "split-ledger.jsonl", targets=classes)
+            ledger_path=self.run / "split-journal.jsonl", targets=classes)
         ok = bool(summary.get("ok"))
         cmd_detail = ""
         if self.cfg.acceptance_command:
@@ -2213,7 +2215,7 @@ class Orchestrator:
                 out["adjudication"] = {
                     "status": "pending", "trigger": "objection",
                     "category": cat, "objection": obj,
-                    "id": "ADJ-" + uuid.uuid4().hex[:12],
+                    "id": "RUL-" + uuid.uuid4().hex[:12],
                 }
         if result != "pass" and "adjudication" not in out:
             rc = (verdict or {}).get("reason_class") or "spec_mismatch"
@@ -2234,7 +2236,7 @@ class Orchestrator:
 
     def adjudicate(self, s: GState) -> dict:
         adj = dict(s.get("adjudication") or {})
-        aid = adj.get("id") or ("ADJ-" + uuid.uuid4().hex[:12])
+        aid = adj.get("id") or ("RUL-" + uuid.uuid4().hex[:12])
         payload = {
             "kind": "adjudication",
             "adjudication_id": aid,
@@ -2277,7 +2279,7 @@ class Orchestrator:
         unit_dir = Path(s.get("unit_dir") or self.run)
         outbox = s.get("outbox_dir") or str(unit_dir / "outbox")
         aid = s.get("approval_id") or (
-            f"APV-{s.get('unit_id')}-{s.get('impl_round')}-{s.get('plan_round')}")
+            f"APR-{s.get('unit_id')}-{s.get('impl_round')}-{s.get('plan_round')}")
         payload = {
             "kind": "approval",
             "approval_id": aid,
@@ -2417,7 +2419,7 @@ class Orchestrator:
             "closed_at": time.time(),
         }
         closure_path = unit_dir / "closure.json"
-        if self.selfimprove:
+        if self.improvement:
             try:
                 # close_unit enriches the closure in place (status fields)
                 # and writes closure.json exactly once; it returns the same
@@ -2570,7 +2572,7 @@ class Orchestrator:
 
 
 def build_graph(orch: Orchestrator):
-    """Wire the nodes into the unit graph (same topology as the design doc)."""
+    """Wire the nodes into the unit graph."""
     g = StateGraph(GState)
     nodes = {
         "intake": orch.intake, "organize": orch.organize,

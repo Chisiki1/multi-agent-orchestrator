@@ -15,7 +15,7 @@ Three ideas sit at the center:
 - **The closure gate**: A unit closes only when its result, verification evidence, distillation (captured learning), and judgments are all in place. If anything is missing, mechanical collation rejects the closure and the unit stays open. Compliance is decided by the structure of the gate, not by each seat's attentiveness. (See [Graph design](docs/graph-design.md), "Stage composition", and [Self-improvement](docs/self-improvement.md), "Firing points" and "Wiring completeness")
 - **Remands and dissent as wiring**: Remands between seats, dissent from the implementation seat, and stops for approval are defined as graph edges and interrupts. A remand returns to its owner with a reason classification and a failure fingerprint; when dissent is raised, execution halts until an adjudication returns. (See [Graph design](docs/graph-design.md), "Edges and remands" and "Dissent and approval (interrupts)")
 - **Self-improvement built in**: Capture, proposal, judgment, and distribution of learning are components inside the unit's closure process. Capture fires automatically at remands and stage handoffs, and judgment runs as a mandatory inventory at closure — the loop does not depend on operational effort bolted on afterwards. (See [Self-improvement](docs/self-improvement.md), "Firing points" and "Wiring completeness")
-- **Liveness by measured progress**: A seat's liveness is judged by measured progress — output updates, file updates, resource usage — rather than by a fixed time limit. A seat that is progressing is never cut off by a clock; a stalled seat is detected and recovered automatically from its checkpoint. (See [Operations](docs/operations.md), "Liveness judgment: by measured progress")
+- **Liveness from two inputs**: Whether a seat or a unit is dead is judged from two inputs: whether its recorded owner process still exists, and whether progress evidence — checkpoint updates, output, file changes — is still being left behind. A seat or unit whose evidence has stopped is recovered and resumed from its checkpoint. (See [Operations](docs/operations.md), "Liveness judgment: by measured progress")
 - **Replaceable seats**: A seat is defined by an adapter interface (startup, input/output, capability declaration), and the agent implementation sitting in it can be swapped. The design does not depend on a specific model or product. (See [Seats and role division](docs/seats-and-roles.md), "The seat adapter interface")
 - **Update discipline**: Dependency versions are pinned to audited ones, and upgrades happen manually, only after a diff audit (telemetry, access to credentials, permissions, compatibility). Telemetry stays off at all times. (See [Update policy](docs/update-policy.md), "Discipline" and "Diff audit")
 
@@ -76,7 +76,7 @@ Try it (requires Python 3.12+ and `pip install -r requirements.txt`):
 
 ## Status
 
-This repository contains the design documents and the reference implementation. The implementation is a generalized form of an orchestrator in actual operation, with every environment-specific part separated into configuration.
+This repository contains the design documents and the reference implementation, with every environment-specific value separated into configuration.
 
 ## License
 

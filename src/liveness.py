@@ -1,8 +1,8 @@
-"""Liveness by measured progress, never by fixed timeouts on the work itself.
+"""Liveness, cleanup, and resume discovery.
 
 Three mechanisms live here:
 
-* **Orphan cleanup.** Seat processes are recorded in ``seat-pids.jsonl`` as
+* **Orphan cleanup.** Seat processes are recorded in ``seat-processes.jsonl`` as
   they start (pid + owning process). After a restart, a recorded seat whose
   owner is gone and whose command line still looks like a seat is killed
   with its whole process tree. Seats owned by a live process are never
@@ -10,7 +10,7 @@ Three mechanisms live here:
 * **Dead-owner recovery.** Session entries marked ``running`` whose owner
   process no longer exists are recovered: the entry is kept (never
   deleted), flagged with an explicit recovery reason, and a recovery record
-  is appended to ``recoveries.jsonl``. A unit under the current run is
+  is appended to ``recovery-log.jsonl``. A unit under the current run is
   exempt — the run's own resume path owns it.
 * **Resume discovery.** After a restart, a host may send nothing but
   boilerplate ("continue where you left off"). The unit to continue is
@@ -20,9 +20,10 @@ Three mechanisms live here:
   start fresh with the original order attached) is made by
   :func:`flow.plan_resume` against a checkpoint probe.
 
-Liveness judgments key off *progress evidence* (owner pid alive, checkpoint
-state advancing), not off wall-clock age: a seat that is still producing is
-never killed for being slow.
+The inputs to every judgment in this module are two: whether the recorded
+owner process still exists, and the progress evidence on disk (checkpoint
+state, recorded activity, output files). Wall-clock age of a unit or a seat
+is not an input.
 """
 
 from __future__ import annotations
@@ -126,7 +127,7 @@ def cleanup_stale_seats(pid_log: Path, events_path: Path | None = None) -> list[
         if events_path is not None:
             rec_out = {"t": time.time(), "pid": os.getpid(),
                        "thread": "recovery", "stage": "cleanup",
-                       "event": "stale_seat_killed", "killed_pid": pid}
+                       "event": "stale_seat_cleaned", "killed_pid": pid}
             try:
                 with open(events_path, "a", encoding="utf-8") as f:
                     f.write(json.dumps(rec_out, ensure_ascii=False) + "\n")
@@ -299,9 +300,9 @@ def build_resume_order(resume_text: str, target: dict) -> str:
         raise ValueError(f"order changed since recovery: {order_path}")
     body = flow.original_order_body(raw.decode("utf-8"))
     return (
-        f"resume_of: {target['unit_id']}\n"
-        f"resume_order_path: {target['order_path']}\n"
-        f"resume_order_sha256: {target['order_sha256']}\n"
+        f"resumed_unit: {target['unit_id']}\n"
+        f"source_order_path: {target['order_path']}\n"
+        f"source_order_sha256: {target['order_sha256']}\n"
         f"\n"
         f"{(resume_text or '').strip()}\n"
         f"\n"

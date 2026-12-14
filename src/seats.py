@@ -15,13 +15,17 @@ to a file, a new process group per seat, an explicit environment
 allowlist with a credential denylist on top, and a verbatim transcript of
 every protocol message.  One call = initialize -> new session -> one
 prompt -> shutdown, and the whole process tree is reaped afterwards.
+
+The timeout defaults in this module (600 s per call, 120 s for ACP
+connect/session setup) are initial values: callers pass explicit timeouts
+(the graph passes its per-stage configuration), and a deployment tunes
+them to its seats.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -29,12 +33,6 @@ import time
 from pathlib import Path
 
 from config import SeatConfig, get_config
-
-# Environment keys always carried over when present (proxy settings are
-# deployment-specific but harmless to forward explicitly).
-_PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
-               "http_proxy", "https_proxy", "no_proxy", "all_proxy")
-
 
 def log(msg: str) -> None:
     sys.stderr.write(f"[seat {time.strftime('%H:%M:%S')}] {msg}\n")
@@ -45,23 +43,22 @@ def log(msg: str) -> None:
 def build_env(seat: SeatConfig, *, extra: dict | None = None) -> dict[str, str]:
     """Build a seat process environment from an allowlist.
 
-    Only PATH/HOME/LANG, the seat's configured allowlist, proxy variables,
-    and explicit extras are passed.  If a forbidden (credential-shaped)
-    variable would end up in the result, that is a configuration error and
-    raises instead of leaking the credential to the seat.
+    The result contains only: PATH and HOME inherited from the parent
+    process, a LANG default, the configured ``seat_env_defaults`` (where a
+    deployment puts things like a telemetry opt-out for its seat tools),
+    the variables named by the seat's allowlist, and explicit per-call
+    extras.  Anything else a deployment wants a seat to see — proxy
+    variables included — goes through the allowlist.  If a forbidden
+    (credential-shaped) variable would end up in the result, that is a
+    configuration error and raises instead of leaking the credential to
+    the seat.
     """
     cfg = get_config()
     home = Path(os.path.expanduser("~"))
-    path = os.pathsep.join([str(home / ".local" / "bin"),
-                            os.path.dirname(shutil.which("node") or "/usr/bin/node"),
-                            "/usr/local/bin", "/usr/bin", "/bin"])
-    env = {"PATH": path, "HOME": str(home), "LANG": "C.UTF-8",
-           "DISABLE_TELEMETRY": "1", "DO_NOT_TRACK": "1"}
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home),
+           "LANG": "C.UTF-8"}
+    env.update(cfg.seat_env_defaults)
     for key in seat.env_allowlist:
-        v = os.environ.get(key)
-        if v:
-            env[key] = v
-    for key in _PROXY_KEYS:
         v = os.environ.get(key)
         if v:
             env[key] = v
@@ -386,11 +383,11 @@ def run_seat(seat_name: str, cwd: Path, prompt: str, *,
         return CommandSeat().call(seat, cwd, prompt, timeout=timeout,
                                   stderr_path=stderr_path)
     if seat.kind == "acp":
-        base = cwd / ".seat-io"
+        base = cwd / ".seat-work"
         return AcpSeatAdapter().call(
             seat, cwd, prompt,
             transcript=transcript or (base / "transcript.jsonl"),
             stderr_path=stderr_path or (base / "stderr.log"),
-            perm_path=perm_path or (base / "permissions.jsonl"),
+            perm_path=perm_path or (base / "permission-log.jsonl"),
             timeout=timeout, pid_log=pid_log)
     raise ValueError(f"unknown seat kind: {seat.kind!r}")

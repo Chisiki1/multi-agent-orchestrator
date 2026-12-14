@@ -147,9 +147,8 @@ def rule_key(condition, action) -> tuple[str, str]:
 def _template_signatures() -> list[dict]:
     """Boilerplate lesson signatures, from configuration.
 
-    A deployment fills these with the fixed sentences of its own retired
-    generators; the shipped default is empty (samples belong in your
-    config, clearly marked as samples).
+    A deployment registers the fixed sentences it wants the drafting gate
+    to reject; the shipped default is empty.
     """
     return get_config().template_signatures
 
@@ -171,9 +170,9 @@ def _is_template_rule(condition, action) -> bool:
     return False
 
 
-def is_legacy_template(entry: dict) -> bool:
-    """An active entry that matches a boilerplate signature and has no
-    closure-grounded source is a legacy template artifact."""
+def is_unbacked_template(entry: dict) -> bool:
+    """An active entry that matches a configured boilerplate signature
+    and has no closure-grounded source."""
     if not isinstance(entry, dict):
         return False
     if not _is_template_rule(entry.get("condition"), entry.get("action")):
@@ -475,7 +474,7 @@ def draft_proposal(uid, unit_type, closure, closure_path, reg, root, drafter,
                     if closure_path is not None else None),
         "findings": findings,
         "new": [],
-        "inventory": {"searched": {"method": "unit_type match + rule-key match",
+        "inventory": {"searched": {"method": "registry search by unit type and rule key",
                                    "considered": sorted(related)},
                       "actions": []},
         "promotions": [],
@@ -577,7 +576,7 @@ def draft_proposal(uid, unit_type, closure, closure_path, reg, root, drafter,
                 a["basis"] = basis
             else:
                 rationale = (a.get("rationale") if a is not None else None) or (
-                    f"real records corroborate the existing rule: "
+                    f"existing records support the rule: "
                     f"{n.get('reason') or ''}").strip()
                 if a is not None:
                     a.clear()
@@ -673,7 +672,7 @@ def draft_proposal(uid, unit_type, closure, closure_path, reg, root, drafter,
 
     base["new"] = new_out
     base["inventory"] = {
-        "searched": {"method": "unit_type match + rule-key match",
+        "searched": {"method": "registry search by unit type and rule key",
                      "considered": sorted(set(related) | dup_targets)},
         "actions": final_actions}
     base["promotions"] = explicit_promotions
@@ -694,17 +693,17 @@ def make_command_drafter(command: str):
     return drafter
 
 
-def purge_legacy_templates(root, dry_run=False) -> dict:
-    """Retire (or supersede) active entries that are legacy template
-    artifacts: they match a boilerplate signature and no closure-grounded
-    source supports them.  A grounded entry with the same rule key takes
-    over via supersede.  The purge itself goes through the same acceptor
-    as any proposal."""
+def retire_unbacked_templates(root, dry_run=False) -> dict:
+    """Registry hygiene: retire (or supersede) active entries that match
+    a configured boilerplate signature and have no closure-grounded
+    source.  A grounded entry with the same rule key takes over via
+    supersede.  The retirement itself goes through the same acceptor as
+    any proposal."""
     root = Path(root)
     evs = self_improvement.events(root)
     reg = self_improvement.fold(evs)
     active = {i: v for i, v in reg.items() if v.get("tier") in _ACTIVE_TIERS}
-    targets = sorted(i for i, v in active.items() if is_legacy_template(v))
+    targets = sorted(i for i, v in active.items() if is_unbacked_template(v))
     untouched = sorted(i for i, v in active.items() if i not in targets)
 
     if not targets:
@@ -714,7 +713,7 @@ def purge_legacy_templates(root, dry_run=False) -> dict:
 
     grounded: dict = {}
     for i, v in active.items():
-        if is_legacy_template(v):
+        if is_unbacked_template(v):
             continue
         has_closure = any(
             isinstance(s, dict) and s.get("type") == "closure"
@@ -737,14 +736,14 @@ def purge_legacy_templates(root, dry_run=False) -> dict:
                 "reasons": []}
 
     stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
-    unit = f"purge-templates-{stamp}"
-    run_dir = root / "selfimprove-runs" / unit
+    unit = f"template-prune-{stamp}"
+    run_dir = root / "improvement-runs" / unit
     run_dir.mkdir(parents=True, exist_ok=True)
     report_path = run_dir / "report.json"
     report = {
         "unit": unit,
-        "rule": "is_legacy_template: matches a boilerplate signature and "
-                "has no closure source with finding_refs",
+        "rule": "matches a configured boilerplate signature and has no "
+                "closure source with finding_refs",
         "targets": [{
             "id": t, "tier": active[t].get("tier"),
             "disposition": "supersede" if dispositions[t] else "retire",
@@ -757,8 +756,8 @@ def purge_legacy_templates(root, dry_run=False) -> dict:
                            encoding="utf-8")
     report_sha = _sha_file(report_path)
     report_ref = {"path": str(report_path), "sha256": report_sha}
-    rationale = ("boilerplate generator output, not grounded in the events "
-                 "of any unit closure")
+    rationale = ("matches a configured boilerplate signature and is not "
+                 "grounded in any unit closure")
 
     actions: list[dict] = []
     for t in targets:
@@ -776,18 +775,18 @@ def purge_legacy_templates(root, dry_run=False) -> dict:
 
     prop = {
         "unit_id": unit,
-        "unit_type": "_purge",
+        "unit_type": "_maintenance",
         "closure": None,
         "findings": [],
         "new": [],
-        "inventory": {"searched": {"method": "legacy-template scan",
+        "inventory": {"searched": {"method": "boilerplate-signature scan",
                                    "considered": sorted(active)},
                       "actions": actions},
         "promotions": [],
         "rejected_refs": [],
     }
     meta = {"_run": str(run_dir)}
-    reasons = self_improvement.validate(prop, "_purge", reg, meta, root, unit, {})
+    reasons = self_improvement.validate(prop, "_maintenance", reg, meta, root, unit, {})
     retired = [t for t in targets if not dispositions[t]]
     superseded = [t for t in targets if dispositions[t]]
     result = {"targets": targets, "retired": retired,
@@ -804,15 +803,15 @@ def purge_legacy_templates(root, dry_run=False) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("purge-templates")
+    p = sub.add_parser("prune-templates")
     p.add_argument("--root", required=True)
     p.add_argument("--dry-run", action="store_true")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
         return int(e.code) if isinstance(e.code, int) else 2
-    if a.command == "purge-templates":
-        out = purge_legacy_templates(Path(a.root), dry_run=a.dry_run)
+    if a.command == "prune-templates":
+        out = retire_unbacked_templates(Path(a.root), dry_run=a.dry_run)
         print(json.dumps(out, ensure_ascii=False))
         return 0 if out.get("accepted") else 1
     return 2

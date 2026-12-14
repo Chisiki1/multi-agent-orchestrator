@@ -32,7 +32,7 @@ from graph import Orchestrator, build_graph, describe_outcome, initial_state, wr
 
 CANON = ["intake", "organize", "design", "implement", "review", "final_check",
          "close", "report"]
-NODE_MAP = {"approval": "approval", "effect": "dispatch", "close": "close",
+NODE_MAP = {"approval": "approval", "dispatch": "dispatch", "close": "close",
             "report": "report"}
 
 
@@ -155,7 +155,7 @@ class RunContext:
             meta = self.load()
             invs = []
             for unit_id in meta.get("units", {}):
-                p = self.unit_dir(unit_id) / "invocations.jsonl"
+                p = self.unit_dir(unit_id) / "seat-calls.jsonl"
                 if not p.exists():
                     continue
                 for line in p.read_text(encoding="utf-8",
@@ -291,7 +291,7 @@ def main(argv=None) -> int:
     p_res.add_argument("--run-dir", required=True)
     p_res.add_argument("--unit-id", required=True)
     p_res.add_argument("--reply", required=True,
-                       help="e.g. 'APPROVE APV-...' or a ruling dict as JSON")
+                       help="e.g. 'APPROVE APR-...' or a ruling dict as JSON")
     a = ap.parse_args(argv)
 
     if a.cmd == "setup":

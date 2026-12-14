@@ -5,9 +5,8 @@ Only entries already promoted to the distribution layer (tier
 keyword overlap, capped so the whole playbook is never injected into a
 seat's context.
 
-The unit-type vocabulary is fixed by configuration; legacy values from
-older registries are read through a mapping table so old entries and old
-orders keep working.
+The unit-type vocabulary is fixed by configuration; stored values are
+normalized through a configuration mapping table before use.
 """
 from __future__ import annotations
 
@@ -18,6 +17,9 @@ from pathlib import Path
 
 from config import get_config
 
+# Initial defaults for selection: the stop-word set, the per-unit cap
+# (``limit`` in :func:`select_for_unit`), and the type-match bonus (+10 in
+# the scoring below) are starting values a deployment can tune.
 STOP = {"the", "and", "for", "with", "this", "that"}
 
 
@@ -123,7 +125,7 @@ def provisional_block(events: list[dict]) -> str:
              "not yet confirmed):"]
     for e in events:
         stage = e.get("stage") or "?"
-        cat = e.get("reason_category") or e.get("reason_class") or "?"
+        cat = e.get("reason_category") or "?"
         text = str(e.get("text") or "").strip().splitlines()
         what = text[0] if text else ""
         lines.append(f"- [provisional] stage={stage} category={cat}: {what}")

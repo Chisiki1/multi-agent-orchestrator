@@ -39,11 +39,13 @@ class OrchestratorConfig:
     # -- seats ------------------------------------------------------------
     seats: dict[str, SeatConfig] = field(default_factory=dict)
     # stage -> seat name.  The stage vocabulary itself is fixed by the graph.
+    # The shipped assignment below is a fictional example: which stages
+    # share a seat is a deployment decision, so set it in your own config.
     stage_seat: dict[str, str] = field(default_factory=lambda: {
         "organize": "organizer", "design": "designer",
-        "implement": "implementer", "review": "designer",
-        "design_view_1": "designer", "design_view_2": "designer",
-        "coverage_note": "organizer",
+        "implement": "implementer", "review": "reviewer",
+        "design_view_1": "designer", "design_view_2": "reviewer",
+        "coverage_note": "designer",
     })
     # -- vocabularies -------------------------------------------------------
     unit_types: tuple[str, ...] = ("research", "feature", "bugfix", "smoke",
@@ -57,34 +59,42 @@ class OrchestratorConfig:
     # Environment variables never passed to a seat process, on top of the
     # allowlist: credential-shaped names of whatever tools you run.
     forbidden_env: tuple[str, ...] = ()
-    # Known boilerplate lesson signatures for the proposer gate.  In a real
-    # deployment these come from your own retired generators; the shipped
-    # defaults are synthetic samples only.
+    # Known boilerplate lesson signatures for the proposer gate: the fixed
+    # sentences the drafting gate must reject.  Ships empty; a deployment
+    # registers its own signatures in its config.
     template_signatures: list[dict] = field(default_factory=list)
     # Implementation producer profiles: a stage plan picks one; the profile
     # decides which seat implements.  First entry is the default.
-    producers: tuple[str, ...] = ("standard", "research-grade")
+    producers: tuple[str, ...] = ("default", "deep-work")
     producer_seat: dict[str, str] = field(default_factory=lambda: {
-        "standard": "implementer", "research-grade": "designer"})
+        "default": "implementer", "deep-work": "reviewer"})
     # Order in which seats are tried when delegating external lookups.
-    seat_priority: tuple[str, ...] = ("designer", "organizer", "implementer")
-    # Name of the shared build directory used by the legacy deliverable
-    # fallback (bare filenames next to this name resolve under base_dir).
-    shared_dir_name: str = "shared-build"
+    seat_priority: tuple[str, ...] = ("implementer", "designer", "organizer")
+    # Name of the shared directory used by the deliverable fallback
+    # (bare filenames next to this name resolve under base_dir).
+    shared_dir_name: str = "shared"
     # Verbs that mark a mentioned path as a creation target.
     creation_hints: tuple[str, ...] = ("create", "write", "output", "save",
                                        "generate", "produce")
     # Tool names (or transcript title words) that count as web access when
-    # grounding external-lookup records.
-    web_tool_names: tuple[str, ...] = ("webfetch", "websearch", "web_fetch",
-                                       "web_search", "search_web",
-                                       "read_url_content", "google_web_search")
+    # grounding external-lookup records.  Tool names belong to the seats a
+    # deployment actually runs, so this ships empty: register the names in
+    # your config (the configuration example shows the shape).
+    web_tool_names: tuple[str, ...] = ()
     # Banner line prefixes emitted by the hosting environment (stripped
     # before judging whether a message is pure resume boilerplate), and
-    # the boilerplate template prefixes themselves.
+    # the boilerplate template prefixes themselves.  Both are strings the
+    # host emits, so they ship empty and are set per deployment.
     host_banner_prefixes: tuple[str, ...] = ()
-    resume_boilerplate_prefixes: tuple[str, ...] = (
-        "Continue where you left off.",)
+    resume_boilerplate_prefixes: tuple[str, ...] = ()
+    # Extra environment entries applied to every seat process (for example
+    # a telemetry opt-out your seat tools honour).  Empty by default; the
+    # mechanism code itself injects nothing beyond PATH/HOME/LANG, the
+    # seat's allowlist, and explicit per-call extras.
+    seat_env_defaults: dict[str, str] = field(default_factory=dict)
+    # Trailing marker that separates a host handoff document from the
+    # user's actual message at its end (matched case-insensitively).
+    handoff_marker: str = "latest message:"
     # -- graph wiring -------------------------------------------------------
     # Per-stage seat-call timeout in seconds.
     stage_timeouts: dict[str, int] = field(default_factory=lambda: {
@@ -164,10 +174,10 @@ class OrchestratorConfig:
             if key in raw:
                 setattr(cfg, key, tuple(raw[key]))
         for key in ("producer_seat", "stage_timeouts", "prompt_templates",
-                    "ruling_phrases"):
+                    "ruling_phrases", "seat_env_defaults"):
             if key in raw:
                 setattr(cfg, key, raw[key])
-        for key in ("ruling_marker", "test_defect_marker"):
+        for key in ("ruling_marker", "test_defect_marker", "handoff_marker"):
             if key in raw:
                 setattr(cfg, key, raw[key])
         for key in ("diff_split_threshold", "handoff_max_attempts"):

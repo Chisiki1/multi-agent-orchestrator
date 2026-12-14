@@ -30,14 +30,14 @@ from config import get_config
 
 # ---------------------------------------------------------------- vocabulary
 DESIGN_MODES = ("fresh", "delta", "adopt")
-RESEARCH_DEPTHS = ("none", "check", "survey", "deep")
+RESEARCH_DEPTHS = ("none", "light", "standard", "thorough")
 RESEARCH_OWNERS = ("organize", "design", "implement")
 REUSE_ROLES = ("design", "tests", "deliverable")
 CAPABILITY_STATES = ("verified", "configured_unverified", "unverified")
 LOOKUP_STATUSES = ("found", "not_found", "tool_unavailable")
 DELIVERABLE_KINDS = ("code", "document")
-DELEGATED_LOOKUP_FILE = "lookup_delegated.json"
-SPLIT_LEDGER = "split-tests.jsonl"
+DELEGATED_LOOKUP_FILE = "delegated-lookup.json"
+SPLIT_LEDGER = "split-runs.jsonl"
 SPLIT_OUTCOMES = ("pass", "fail", "timeout", "no_tests")
 SEED_NAMES = ("design.md", "test_unit.py", "coverage.json")
 STRUCTURAL_CALLS = ("ast.parse", "ast.walk", "inspect.getsource",
@@ -62,11 +62,11 @@ def default_research_depth(triage: dict) -> str:
     volume = triage.get("design_volume")
     tags = triage.get("tags") or []
     if ut == "research" and ambiguity == "high" and volume == "detailed":
-        return "deep"
+        return "thorough"
     if ut == "research" or ambiguity == "high":
-        return "survey"
+        return "standard"
     if "external_freshness" in tags or ut in ("feature", "ops"):
-        return "check"
+        return "light"
     return "none"
 
 
@@ -604,7 +604,7 @@ _ABS_RE = re.compile(r"(?<![\w./~-])(/(?:[^\s/,;:]|/(?=\S))+?\.[A-Za-z0-9]+)")
 def legacy_candidates(order_text: str, *, shared_root=None) -> list[str]:
     """Fallback deliverable candidates from an order with no declaration:
     absolute paths it mentions, plus bare filenames named next to the
-    configured shared-build directory."""
+    configured shared directory."""
     cfg = get_config()
     text = order_text or ""
     out: list[str] = []
@@ -1011,7 +1011,7 @@ def plan_resume(target: dict, probe, *, default_db: str | None = None) -> dict:
             "reason": live_reason, "source": source}
 
 
-RESUME_HEADER_KEYS = ("resume_of", "resume_order_path", "resume_order_sha256")
+RESUME_HEADER_KEYS = ("resumed_unit", "source_order_path", "source_order_sha256")
 
 
 def resume_lineage(order_text: str) -> dict | None:
@@ -1040,18 +1040,18 @@ def resume_lineage(order_text: str) -> dict | None:
 def resume_unit_dir(lineage: dict | None, units_root) -> Path | None:
     if not isinstance(lineage, dict) or not lineage:
         return None
-    order_path = lineage.get("resume_order_path")
+    order_path = lineage.get("source_order_path")
     if isinstance(order_path, str) and order_path.strip():
         parent = Path(order_path).expanduser().parent
         if parent.is_dir():
             return parent
-    resume_of = lineage.get("resume_of")
-    if not isinstance(resume_of, str) or not resume_of.strip():
+    resumed_unit = lineage.get("resumed_unit")
+    if not isinstance(resumed_unit, str) or not resumed_unit.strip():
         return None
-    id_dir = Path(units_root) / resume_of
+    id_dir = Path(units_root) / resumed_unit
     if id_dir.is_dir():
         return id_dir
-    abs_path = Path(resume_of).expanduser()
+    abs_path = Path(resumed_unit).expanduser()
     if abs_path.is_absolute() and abs_path.is_dir():
         return abs_path
     return None
@@ -1067,7 +1067,7 @@ def resume_seed_source(order_text: str, units_root) -> Path | None:
     return latest_design_round(unit_dir)
 
 
-RESUME_MAX_CHARS = 600
+RESUME_MAX_CHARS = 1000
 
 
 def is_resume_boilerplate(text: str | None) -> bool:
@@ -1421,7 +1421,7 @@ def parallel_packages_enabled(wiring_path) -> bool:
         obj = json.loads(Path(wiring_path).read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return False
-    return isinstance(obj, dict) and obj.get("parallel_packages_enabled") is True
+    return isinstance(obj, dict) and obj.get("parallel_work_packages") is True
 
 
 # ---------------------------------------------------------------- split test runs
@@ -1638,7 +1638,7 @@ def test_class_timeout(wiring_path) -> float | None:
         obj = json.loads(Path(wiring_path).read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return None
-    value = obj.get("test_class_timeout_seconds") if isinstance(obj, dict) else None
+    value = obj.get("per_class_timeout_seconds") if isinstance(obj, dict) else None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return value if value > 0 else None

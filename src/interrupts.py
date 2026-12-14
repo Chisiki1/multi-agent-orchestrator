@@ -31,10 +31,10 @@ from pathlib import Path
 
 from config import get_config
 
-TOKEN_RE = re.compile(r"(?i)\b(APPROVE|DENY)\s+(APV-[0-9A-Za-z-]+)\b")
+TOKEN_RE = re.compile(r"(?i)\b(APPROVE|DENY)\s+(APR-[0-9A-Za-z-]+)\b")
 ADJ_TOKEN_RE = re.compile(
-    r"(?i)\bADJUDICATE\s+(ADJ-[0-9A-Za-z-]+)\s+(continue|design|organize|abort)\b")
-ADJ_ID_RE = re.compile(r"\bADJ-[0-9A-Za-z-]+\b")
+    r"(?i)\bADJUDICATE\s+(RUL-[0-9A-Za-z-]+)\s+(continue|design|organize|abort)\b")
+ADJ_ID_RE = re.compile(r"\bRUL-[0-9A-Za-z-]+\b")
 
 
 def log(msg: str) -> None:
@@ -54,9 +54,11 @@ def log(msg: str) -> None:
 _USER_REQUEST_RE = re.compile(r"<user_request>(.*?)</user_request>", re.S)
 _INSTRUCTIONS_RE = re.compile(
     r"<host_instructions>.*?</host_instructions>", re.S)
+# Example wrapper formats a host might inject around the user's text.
+# These are illustrative: adapt the tag names to your own host.
 _WRAPPER_RES = (
-    re.compile(r"<runtime_info>.*?</runtime_info>", re.S),
-    re.compile(r"<linking_info>.*?</linking_info>", re.S),
+    re.compile(r"<runtime_context>.*?</runtime_context>", re.S),
+    re.compile(r"<link_context>.*?</link_context>", re.S),
 )
 
 
@@ -96,12 +98,13 @@ def extract_text(prompt) -> str:
 def actual_user_message(text: str) -> str:
     """Return the user's actual utterance from a context-handoff document.
 
-    Some hosts restart a session with a long handoff document that ends with
-    ``User message:`` and the real message. The history may contain old
-    APPROVE/DENY lines, so only this trailing part is used for reply
-    matching.
+    Some hosts restart a session with a long handoff document that ends
+    with a marker line (configured as ``handoff_marker``) followed by the
+    real message. The history may contain old APPROVE/DENY lines, so only
+    this trailing part is used for reply matching.
     """
-    ms = list(re.finditer(r"user message:", text or "", re.I))
+    marker = get_config().handoff_marker
+    ms = list(re.finditer(re.escape(marker), text or "", re.I))
     if ms:
         return text[ms[-1].end():].strip()
     return (text or "").strip()
@@ -247,8 +250,7 @@ def format_question(p: dict) -> str:
     """The approval question as presented to the human (id included)."""
     aid = p.get("approval_id")
     return (
-        "[Approval requested: simulated external dispatch — no real "
-        "external communication happens]\n"
+        "[Approval requested: external send]\n"
         f"Approval ID: {aid}\n"
         f"What: {p.get('what')}\n"
         f"Where: {p.get('where')}\n"

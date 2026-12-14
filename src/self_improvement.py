@@ -5,7 +5,7 @@ append-only improvement log, an append-only lesson-event stream, and a
 registry folded from that stream.  It never rewrites history:
 
 - Capture is append-only to the improvement log.
-- The registry is a *view* folded from ``lesson-events.jsonl``; updates
+- The registry is a *view* folded from ``rule-events.jsonl``; updates
   are differential events only.  A proposal that asks for a full registry
   rewrite is rejected -- no code path applies one.
 - A deterministic acceptor (:func:`validate`) decides whether a drafted
@@ -71,7 +71,7 @@ def save(path: Path, obj) -> None:
 
 
 def events(root: Path) -> list[dict]:
-    p = Path(root) / "lesson-events.jsonl"
+    p = Path(root) / "rule-events.jsonl"
     return ([json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()
              if x.strip()] if p.exists() else [])
 
@@ -111,12 +111,12 @@ def fold(evs: list[dict]) -> dict:
 
 
 def registry(root: Path) -> dict:
-    p = Path(root) / "lesson-registry.json"
+    p = Path(root) / "rule-registry.json"
     return load(p).get("entries", {}) if p.exists() else {}
 
 
 def write_registry(root: Path, reg: dict) -> None:
-    save(Path(root) / "lesson-registry.json", {"entries": reg})
+    save(Path(root) / "rule-registry.json", {"entries": reg})
 
 
 def emit(root: Path, op: str, i: str, unit: str, data: dict) -> None:
@@ -127,7 +127,7 @@ def emit(root: Path, op: str, i: str, unit: str, data: dict) -> None:
     seq = (evs[-1]["seq"] + 1) if evs else 1
     e = {"seq": seq, "at": time.time(), "op": op, "id": i, "unit_id": unit,
          "data": data}
-    with open(root / "lesson-events.jsonl", "a", encoding="utf-8") as f:
+    with open(root / "rule-events.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(e, ensure_ascii=False) + "\n")
     write_registry(root, fold(events(root)))
 
@@ -160,7 +160,7 @@ def capture(root: Path, uid: str, closure_path: Path) -> None:
     }
     sec = (f"\n{LOG_CLOSURE_HEADER}{uid}\n```json\n"
            f"{json.dumps(rec, ensure_ascii=False)}\n```\n")
-    with open(root / "improvement-log.md", "a", encoding="utf-8") as f:
+    with open(root / "improvement-journal.md", "a", encoding="utf-8") as f:
         f.write(sec)
 
 
@@ -339,12 +339,14 @@ def _append_rejection_buffer(root: Path, uid: str, prop: dict,
               "- new: " + ("; ".join(new_conditions) or "none"),
               "- promotions: " + ("; ".join(promotions) or "none"),
               "- inventory: " + ("; ".join(actions) or "none")]
-    with open(root / "improvement-log.md", "a", encoding="utf-8") as f:
+    with open(root / "improvement-journal.md", "a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
 
 def _recent_rejections(root: Path, limit: int = 3) -> list[dict]:
-    log = Path(root) / "improvement-log.md"
+    # ``limit`` (and the display truncations in this module) are initial
+    # values: how much recent history a check reads is a tuning choice.
+    log = Path(root) / "improvement-journal.md"
     if not log.exists():
         return []
     try:
@@ -422,7 +424,7 @@ def _record_usage(root: Path, unit: dict, closure_path: Path, closure: dict,
         if injected_path:
             ip = Path(injected_path)
         else:
-            ip = Path(closure_path).parents[3] / "injected_lessons.json"
+            ip = Path(closure_path).parents[3] / "injected_rules.json"
         if not ip.is_file():
             return
         rec = json.loads(ip.read_text(encoding="utf-8"))
@@ -527,8 +529,8 @@ def run_probes(run: Path) -> None:
     meta2 = dict(meta)
     meta2["_run"] = str(run)
     probe_dir = run / "probes"
-    for pf in sorted(probe_dir.glob("P*.json")):
-        uid = "probe-" + pf.name.split("_")[0]
+    for pf in sorted(probe_dir.glob("probe-*.json")):
+        uid = pf.stem
         prop = load(pf)
         out = run / "out" / uid
         out.mkdir(parents=True, exist_ok=True)
@@ -543,7 +545,11 @@ def run_probes(run: Path) -> None:
 
 
 def spot_check_candidates(root, drafter_seat: str | None = None) -> list[dict]:
-    """Active entries drafted by the drafting seat that no audit has read yet."""
+    """Active entries drafted by the drafting seat that no audit has read yet.
+
+    The spot check rests on a division of roles: the seat that drafted an
+    entry is never the seat that reads it back for the audit.
+    """
     root = Path(root)
     reg = registry(root)
     drafted_ids: set[str] = set()
@@ -574,7 +580,7 @@ def write_spot_check_ledger(root, reader: str = "auditor") -> Path:
     root_path = Path(root)
     rows = [{**c, "confirmed": None, "reader": reader}
             for c in spot_check_candidates(root_path)]
-    path = root_path / "spot-check-ledger.json"
+    path = root_path / "spotcheck-journal.json"
     save(path, {"rows": rows})
     return path
 
@@ -614,7 +620,7 @@ def weekly(run: Path) -> dict:
     for u in meta["units"]:
         uid = u["unit_id"]
         c = closures.get(uid) or {}
-        status = c.get("selfimprove_status")
+        status = c.get("improvement_status")
         if status in status_counts:
             status_counts[status] += 1
         else:
@@ -667,7 +673,7 @@ def weekly(run: Path) -> dict:
                 1 for e in evs if e["op"] == "promote"
                 and ((e.get("data") or {}).get("basis") or {}).get("type") == "verification"),
         },
-        "selfimprove": {
+        "improvement": {
             "status_counts": status_counts,
             "deferred_pending": deferred_pending,
             "loop_defects": loop_defects,

@@ -79,13 +79,13 @@ def main() -> int:
           graph.needs_approval("please send the summary", cfg))
     check("needs_approval plain order",
           not graph.needs_approval("write a module", cfg))
-    aid = "APV-unit-1-1"
+    aid = "APR-unit-1-1"
     check("parse_resume matching id",
           graph.parse_resume(f"APPROVE {aid}", aid, cfg) == "approved")
     check("parse_resume mismatched id is invalid",
-          graph.parse_resume("APPROVE APV-other-9-9", aid, cfg) == "invalid")
+          graph.parse_resume("APPROVE APR-other-9-9", aid, cfg) == "invalid")
     check("parse_resume dict mismatch is invalid",
-          graph.parse_resume({"decision": "approve", "approval_id": "APV-x"},
+          graph.parse_resume({"decision": "approve", "approval_id": "APR-x"},
                              aid, cfg) == "invalid")
 
     # -- triage ----------------------------------------------------------------
@@ -197,14 +197,14 @@ def main() -> int:
     check("mock seat round trip", res["ok"] and res["text"] == "reply:hello")
 
     # -- adjudication reply parsing ---------------------------------------------------
-    payload = {"adjudication_id": "ADJ-abc123"}
+    payload = {"adjudication_id": "RUL-abc123"}
     parsed = interrupts.parse_adjudication_reply(
-        "ADJUDICATE ADJ-abc123 design", payload)
+        "ADJUDICATE RUL-abc123 design", payload)
     check("adjudication token parses",
           parsed is not None and parsed["decision"] == "design")
     check("adjudication wrong id refused",
           interrupts.parse_adjudication_reply(
-              "ADJUDICATE ADJ-other design", payload) is None)
+              "ADJUDICATE RUL-other design", payload) is None)
 
     # -- full turn cycle through the agent server --------------------------------------
     import agent_server
@@ -233,7 +233,7 @@ def main() -> int:
               out1.get("status") == "interrupted" and bool(out1.get("approval")),
               str(out1)[:200])
         pending_id = (out1.get("approval") or {}).get("approval_id")
-        out2 = agent_server.turn("sess-1", "APPROVE APV-wrong-0-0")
+        out2 = agent_server.turn("sess-1", "APPROVE APR-wrong-0-0")
         check("turn refuses a wrong approval id",
               out2.get("status") == "refused", str(out2)[:200])
         out3 = agent_server.turn("sess-1", f"APPROVE {pending_id}")

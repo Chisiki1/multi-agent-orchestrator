@@ -39,9 +39,9 @@ import self_improvement
 import seats as seats_module
 from config import get_config
 
-CAPTURE_EVENTS = "capture-events.jsonl"
-QUEUE_FILE = "draft-queue.jsonl"
-SELFIMPROVE_STATUSES = ("processed", "deferred", "error")
+CAPTURE_EVENTS = "capture-log.jsonl"
+QUEUE_FILE = "draft-backlog.jsonl"
+IMPROVEMENT_STATUSES = ("processed", "deferred", "error")
 
 
 def _safe_name(name: str) -> str:
@@ -108,7 +108,7 @@ def _already_processed(root: Path, uid: str) -> bool:
         if (e.get("op") == "enqueue" and e.get("unit_id") == uid
                 and e.get("entry_id") in done):
             return True
-    wiring = root / "selfimprove-wiring.jsonl"
+    wiring = root / "improvement-wiring.jsonl"
     if wiring.is_file():
         for line in wiring.read_text(encoding="utf-8").splitlines():
             if not line.strip():
@@ -125,7 +125,7 @@ def _already_processed(root: Path, uid: str) -> bool:
 def _append_wiring(root: Path, rec: dict) -> None:
     try:
         root.mkdir(parents=True, exist_ok=True)
-        with open(root / "selfimprove-wiring.jsonl", "a", encoding="utf-8") as f:
+        with open(root / "improvement-wiring.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception as e:  # noqa: BLE001 - logging must never escape
         try:
@@ -170,14 +170,18 @@ def _infer_unit_type(unit_dir: Path):
 
 
 def _unit_type_for(closure_path: Path) -> str:
+    # Fallback chain: the unit's recorded type, the environment override,
+    # inference from the order text, and finally the first configured
+    # unit type.
+    fallback = get_config().unit_types[0]
     try:
         unit_dir = Path(closure_path).parents[3]
     except Exception:  # noqa: BLE001
-        return os.environ.get("ORCHESTRATOR_UNIT_TYPE") or "feature"
-    injected = unit_dir / "injected_lessons.json"
+        return os.environ.get("ORCHESTRATOR_UNIT_TYPE") or fallback
+    injected = unit_dir / "injected_rules.json"
     return (_injected_unit_type(injected)
             or os.environ.get("ORCHESTRATOR_UNIT_TYPE")
-            or _infer_unit_type(unit_dir) or "feature")
+            or _infer_unit_type(unit_dir) or fallback)
 
 
 # ---------------------------------------------------------------- drafters
@@ -197,9 +201,9 @@ def _seat_drafter(name: str):
             name,
             cwd=d,
             prompt=prompt,
-            transcript=d / "draft.transcript.jsonl",
-            stderr_path=d / "draft.stderr.log",
-            perm_path=d / "draft.perm.jsonl",
+            transcript=d / "drafter-transcript.jsonl",
+            stderr_path=d / "drafter-stderr.log",
+            perm_path=d / "drafter-permissions.jsonl",
         )
         if isinstance(res, dict):
             text = res.get("text")
@@ -213,10 +217,10 @@ def _seat_drafter(name: str):
 def resolve_drafter(root):
     """Resolve the drafting seat from the environment at call time.
 
-    ``ORCHESTRATOR_SELFIMPROVE_DRAFTER`` accepts ``off``, ``cmd:<command>``
+    ``ORCHESTRATOR_IMPROVEMENT_DRAFTER`` accepts ``off``, ``cmd:<command>``
     or ``seat:<seat name>``.  Unset means no drafter (drafting defers).
     """
-    value = os.environ.get("ORCHESTRATOR_SELFIMPROVE_DRAFTER")
+    value = os.environ.get("ORCHESTRATOR_IMPROVEMENT_DRAFTER")
     if value:
         value = value.strip()
         if value == "off":
@@ -236,7 +240,7 @@ def _record_fitness(root: Path, closure: dict, closure_path: Path,
     try:
         uid = closure.get("unit_id")
         try:
-            ip = Path(closure_path).parents[3] / "injected_lessons.json"
+            ip = Path(closure_path).parents[3] / "injected_rules.json"
         except Exception:  # noqa: BLE001
             return []
         if not ip.is_file():
@@ -340,7 +344,7 @@ def capture_closure(closure: dict, closure_path, root=None) -> dict:
     lock_fh = None
     try:
         root_path.mkdir(parents=True, exist_ok=True)
-        lock_fh = open(root_path / ".selfimprove.lock", "a+")
+        lock_fh = open(root_path / ".improvement.lock", "a+")
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         uid = closure.get("unit_id")
         if not isinstance(uid, str) or not uid:
@@ -373,7 +377,7 @@ def capture_closure(closure: dict, closure_path, root=None) -> dict:
         }
         sec = (f"\n{self_improvement.LOG_CLOSURE_HEADER}{uid}\n```json\n"
                f"{json.dumps(rec, ensure_ascii=False)}\n```\n")
-        with open(root_path / "improvement-log.md", "a", encoding="utf-8") as f:
+        with open(root_path / "improvement-journal.md", "a", encoding="utf-8") as f:
             f.write(sec)
 
         harmful = _record_fitness(root_path, closure, cp, body_sha)
@@ -411,7 +415,7 @@ def pending_drafts(root=None) -> list[dict]:
 def enqueue_draft(unit_id: str, closure_path, reason: str, root=None) -> dict:
     root_path = Path(root) if root else resolve_root()
     root_path.mkdir(parents=True, exist_ok=True)
-    lock_fh = open(root_path / ".selfimprove.lock", "a+")
+    lock_fh = open(root_path / ".improvement.lock", "a+")
     try:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         pending = _pending(root_path)
@@ -467,9 +471,9 @@ def _run_units(uid: str, closure_path: Path, root: Path,
         unit_dir = Path(closure_path).parents[3]
     except Exception:  # noqa: BLE001
         unit_dir = Path(closure_path).parent
-    injected = unit_dir / "injected_lessons.json"
+    injected = unit_dir / "injected_rules.json"
     ut = _unit_type_for(closure_path)
-    run_dir = root / "selfimprove-runs" / _safe_name(uid)
+    run_dir = root / "improvement-runs" / _safe_name(uid)
     run_dir.mkdir(parents=True, exist_ok=True)
     meta = {
         "root": str(root), "source": "live-wiring",
@@ -494,7 +498,7 @@ def drain_queue(root=None, drafter=None, limit=None) -> dict:
     lock_fh = None
     try:
         root_path.mkdir(parents=True, exist_ok=True)
-        lock_fh = open(root_path / ".selfimprove.lock", "a+")
+        lock_fh = open(root_path / ".improvement.lock", "a+")
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -516,7 +520,7 @@ def drain_queue(root=None, drafter=None, limit=None) -> dict:
                 if entry.get("closure_sha256") \
                         and _sha_file(cp) != entry["closure_sha256"]:
                     raise ValueError("closure sha256 mismatch")
-                run_dir = root_path / "selfimprove-runs" / _safe_name(uid)
+                run_dir = root_path / "improvement-runs" / _safe_name(uid)
                 _prepare_draft_rerun(run_dir, uid)
                 _run_units(uid, cp, root_path, drafter=drafter, capture=False)
                 decision = json.loads(
@@ -610,16 +614,16 @@ def close_unit(closure: dict, closure_path, root=None, enabled=True) -> dict:
     closure["fitness_alert_ids"] = []
     closure["capture_events"] = 0
     if not enabled:
-        closure["selfimprove_status"] = "deferred"
-        closure["selfimprove_reason"] = "disabled"
+        closure["improvement_status"] = "deferred"
+        closure["improvement_reason"] = "disabled"
         closure["loop_defect"] = detect_loop_defect(closure, 0)
         _write_closure(cp, closure)
         return closure
     cap = capture_closure(closure, cp, root=root_path)
     closure["capture_events"] = int(cap.get("capture_events") or 0)
     if not cap.get("ok"):
-        closure["selfimprove_status"] = "error"
-        closure["selfimprove_error"] = cap.get("error") or "capture failed"
+        closure["improvement_status"] = "error"
+        closure["improvement_error"] = cap.get("error") or "capture failed"
         closure["fitness_alert"] = False
         closure["fitness_alert_ids"] = []
         closure["loop_defect"] = detect_loop_defect(
@@ -638,12 +642,12 @@ def close_unit(closure: dict, closure_path, root=None, enabled=True) -> dict:
             self_improvement.registry(root_path), ut)
         if not findings and not related:
             _run_units(uid, cp, root_path, drafter=None, capture=False)
-            closure["selfimprove_status"] = "processed"
+            closure["improvement_status"] = "processed"
             closure["deferred_count"] = 0
             _write_closure(cp, closure)
             return closure
         root_path.mkdir(parents=True, exist_ok=True)
-        lock_fh = open(root_path / ".selfimprove.lock", "a+")
+        lock_fh = open(root_path / ".improvement.lock", "a+")
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             pending = _pending(root_path)
@@ -656,8 +660,8 @@ def close_unit(closure: dict, closure_path, root=None, enabled=True) -> dict:
                 entry_id = "Q-" + uuid.uuid4().hex[:12]
                 deferred_count = len(pending) + 1
             reason = "findings" if findings else "related_lessons"
-            closure["selfimprove_status"] = "deferred"
-            closure["selfimprove_reason"] = reason
+            closure["improvement_status"] = "deferred"
+            closure["improvement_reason"] = reason
             closure["draft_queue_entry"] = entry_id
             closure["deferred_count"] = deferred_count
             _write_closure(cp, closure)
@@ -678,50 +682,65 @@ def close_unit(closure: dict, closure_path, root=None, enabled=True) -> dict:
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as e:  # noqa: BLE001 - never fail the closure
-        closure["selfimprove_status"] = "error"
-        closure["selfimprove_error"] = f"{type(e).__name__}: {e}"
+        closure["improvement_status"] = "error"
+        closure["improvement_error"] = f"{type(e).__name__}: {e}"
         closure["loop_defect"] = detect_loop_defect(
             closure, closure["capture_events"])
         _write_closure(cp, closure)
         return closure
 
 
-# ---------------------------------------------------------------- canary / gate
-def template_canary() -> dict:
-    """Run a drafting pass whose only draft is a boilerplate template
-    sentence (from configuration).  Uses a fresh temporary root; never
-    writes to the production root.  The template must be flagged by the
-    drafting gate and must never reach the registry."""
+# ---------------------------------------------------------------- self-check / gate
+def template_self_check() -> dict:
+    """Synthetic end-to-end check of the drafting gate.
+
+    Builds a synthetic unit closure in a fresh temporary root, runs a
+    drafting pass whose only draft is a boilerplate template sentence
+    (from configuration), and verifies the gate flags the sentence and
+    keeps it out of the registry.  Never writes to the production root.
+    A deployment that registers no template signature has nothing to
+    check and gets ``ok: False`` with that reason.
+    """
     sigs = get_config().template_signatures
     if not sigs:
         return {"ok": False,
-                "issues": ["no template signature configured; canary cannot run"]}
+                "issues": ["no template signature configured; "
+                           "self-check cannot run"]}
     issues: list[str] = []
-    tmp = Path(tempfile.mkdtemp(prefix="canary-"))
+    unit_type = "smoke"
+    unit_id = "selfcheck-unit"
+    tmp = Path(tempfile.mkdtemp(prefix="selfcheck-"))
     try:
         sig = sigs[0]
         condition = sig.get("condition")
         if condition is None:
-            condition = "feature" + sig.get("condition_suffix", "")
+            condition = unit_type + sig.get("condition_suffix", "")
         draft = {
             "new": [{"condition": condition, "action": sig["action"],
-                     "reason": "canary", "unit_types": ["feature"],
-                     "finding_refs": ["rej-1"]}],
-            "inventory": {"searched": {"method": "canary", "considered": []},
+                     "reason": "self-check", "unit_types": [unit_type],
+                     "finding_refs": ["finding-1", "finding-2"]}],
+            "inventory": {"searched": {"method": "self-check",
+                                       "considered": []},
                           "actions": []},
             "promotions": [],
         }
 
         def drafter(prompt, context):
             return json.dumps(draft, ensure_ascii=False)
-        drafter.seat = "canary"
-        closure = {"unit_id": "canary-unit", "result": "fail",
-                   "rejections": [{"reason_class": "spec_mismatch",
-                                   "stage": "review",
-                                   "feedback": {"what": "w", "why": "y"}}]}
+        drafter.seat = "self-check"
+        closure = {"unit_id": unit_id, "result": "fail",
+                   "rejections": [
+                       {"reason_class": "impl_bug", "stage": "implement",
+                        "feedback": {"what": "synthetic defect one",
+                                     "why": "self-check fixture",
+                                     "fix": "none"}},
+                       {"reason_class": "spec_mismatch", "stage": "review",
+                        "feedback": {"what": "synthetic defect two",
+                                     "why": "self-check fixture",
+                                     "fix": "none"}}]}
         cp = tmp / "closure.json"
         cp.write_text(json.dumps(closure, ensure_ascii=False), encoding="utf-8")
-        prop = proposer.draft_proposal("canary-unit", "feature", closure, cp,
+        prop = proposer.draft_proposal(unit_id, unit_type, closure, cp,
                                        {}, tmp, drafter)
         draft_issues = prop.get("draft_issues") or []
         if not any("template lesson" in str(i) for i in draft_issues):
@@ -729,16 +748,16 @@ def template_canary() -> dict:
         accepted = False
         if prop.get("new"):
             reasons = self_improvement.validate(
-                prop, "feature", {}, {"_run": str(tmp)}, tmp, "canary-unit", {})
+                prop, unit_type, {}, {"_run": str(tmp)}, tmp, unit_id, {})
             accepted = not reasons
         if accepted:
             issues.append("template sentence was accepted into the registry")
         return {"ok": not issues, "issues": issues}
     except (KeyboardInterrupt, SystemExit):
         raise
-    except BaseException as e:  # noqa: BLE001 - canary must report, not raise
+    except BaseException as e:  # noqa: BLE001 - self-check must report, not raise
         return {"ok": False,
-                "issues": [f"canary error: {type(e).__name__}: {e}"]}
+                "issues": [f"self-check error: {type(e).__name__}: {e}"]}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -769,8 +788,8 @@ def through_gate(unit_dir, root=None) -> dict:
     uid = closure.get("unit_id")
     rejections = closure.get("rejections") or []
     result = closure.get("result")
-    status = closure.get("selfimprove_status")
-    add("selfimprove_status", status in SELFIMPROVE_STATUSES, str(status))
+    status = closure.get("improvement_status")
+    add("improvement_status", status in IMPROVEMENT_STATUSES, str(status))
     evs = _read_jsonl(root_path / CAPTURE_EVENTS)
     mine = [e for e in evs if e.get("unit_id") == uid]
     closure_evs = [e for e in mine if e.get("phase") != "immediate"]

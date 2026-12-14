@@ -18,7 +18,7 @@ One ``session/prompt`` turn does exactly one of these things:
 * **Start a new unit.** Otherwise the message is the order: a unit is
   assigned in the current run, its identity is written, and the graph runs.
 
-The session -> thread map is persisted (``sessions.json`` under the data
+The session -> thread map is persisted (``session-registry.json`` under the data
 directory), so all of this survives a process restart. The graph runs
 synchronously inside the turn; ACP hosts call ``turn`` from a worker
 thread, and other sessions keep their own entries meanwhile.
@@ -43,6 +43,9 @@ from config import get_config
 from graph import describe_outcome, initial_state, needs_approval
 from runner import RunContext, resolve_run_dir, run_graph
 
+# Initial default: how long a turn waits for a unit that is still running
+# before reporting the wait as timed out. A deployment tunes this to its
+# stage timeouts.
 WAIT_TIMEOUT = 1200.0
 
 
@@ -63,11 +66,11 @@ def _data_dir() -> Path:
 
 def sessions_path() -> Path:
     env = os.environ.get("ORCHESTRATOR_SESSIONS")
-    return Path(env) if env else _data_dir() / "sessions.json"
+    return Path(env) if env else _data_dir() / "session-registry.json"
 
 
 def recovery_log_path() -> Path:
-    return _data_dir() / "recoveries.jsonl"
+    return _data_dir() / "recovery-log.jsonl"
 
 
 def load_sessions() -> dict:
@@ -256,7 +259,7 @@ def turn(session_id: str, text: str, run: RunContext | None = None) -> dict:
         interrupts.extract_user_text(text))
     tokens = interrupts.reply_tokens(user_text)
 
-    # Recover a legacy pending entry whose payload was never persisted:
+    # Recover a pending entry whose payload was never persisted:
     # read the interrupt back out of the checkpoint DB.
     entry_kind = interrupts.pending_kind(entry) if entry else None
     if entry and entry.get("pending") and entry_kind is None:
