@@ -56,9 +56,27 @@ flowchart LR
 | [運用](docs/operations.md) | 死活判定（前進の実測）、費用と資源の計測、報告の形 |
 | [設定例](examples/config.example.yaml) | 設定の全体像を示す、一般化した架空の例 |
 
+## コード
+
+設計に対応する参照実装が `src/` にあります。モックの席で最後まで動くため、外部サービスなしで試せます。
+
+- `src/config.py` — 環境ごとに変わる値（ディレクトリ、席のコマンド、語彙、承認マーカー）を全て設定として分離
+- `src/graph.py` — 単位のグラフ本体: 段、検証、差し戻しのルーティング、承認と裁定の割り込み、チェックポイントからの再開
+- `src/flow.py` — 段の計画と台帳、再利用の検証、失敗の指紋とルーティング
+- `src/seats.py` — 席のインターフェース: モック席、汎用のコマンド席、ACPアダプタの例
+- `src/self_improvement.py` / `src/proposer.py` / `src/live_wiring.py` — 自己改善の循環（捕捉 → 起案 → 検証 → 反映）と、単位の閉鎖への組み込み
+- `src/playbook.py` — プレイブックの選択と注入
+- `src/interrupts.py` / `src/liveness.py` / `src/agent_server.py` — 人が止めるための配線、前進実測による死活判定と回収、ACPエージェントサーバー
+- `src/runner.py` — 実行メタデータと小さなCLIドライバ
+
+試し方（要 Python 3.12+ と `pip install -r requirements.txt`）:
+
+    python examples/selftest.py     # プロトコル水準のチェック
+    python examples/minimal_run.py  # モック席で単位が1周する実行例
+
 ## 状態
 
-このリポジトリで公開しているのは設計文書です。設計に対応する参照実装は今後の段として扱い、整い次第このリポジトリに追加します。
+設計文書と参照実装を収録しています。参照実装は、実際に運用しているオーケストレーターの実装から、環境固有の部分を設定へ分離して一般化したものです。
 
 ## ライセンス
 

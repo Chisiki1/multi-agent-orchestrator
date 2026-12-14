@@ -56,9 +56,27 @@ The design assumes a graph execution framework that provides state, nodes, condi
 | [Operations](docs/operations.md) | Liveness judgment (measured progress), cost and resource measurement, the form of reports |
 | [Configuration example](examples/config.example.yaml) | A generalized, fictional example showing the overall shape of the configuration |
 
+## Code
+
+The reference implementation lives in `src/` and runs end to end with mock seats — no external service is required:
+
+- `src/config.py` — every environment-specific value (directories, seat commands, vocabularies, approval markers) as configuration.
+- `src/graph.py` — the unit graph: stages, verification, rejection routing, approval/adjudication interrupts, checkpointed resume.
+- `src/flow.py` — stage plans, the stage ledger and reuse verification, failure fingerprinting and routing, split tests.
+- `src/seats.py` — the seat interface: mock seats, a generic command seat, and an ACP adapter example.
+- `src/self_improvement.py`, `src/proposer.py`, `src/live_wiring.py` — the self-improvement loop (capture → propose → validate → apply) and its wiring into unit closure.
+- `src/playbook.py` — playbook selection and injection.
+- `src/interrupts.py`, `src/liveness.py`, `src/agent_server.py` — the human-stop plumbing, progress-based liveness and recovery, and an ACP agent server.
+- `src/runner.py` — run metadata and a small CLI driver.
+
+Try it (requires Python 3.12+ and `pip install -r requirements.txt`):
+
+    python examples/selftest.py     # protocol-level checks
+    python examples/minimal_run.py  # a full unit cycle with mock seats
+
 ## Status
 
-This repository publishes design documents. A reference implementation of the design is a later stage and will be added to this repository when it is ready.
+This repository contains the design documents and the reference implementation. The implementation is a generalized form of an orchestrator in actual operation, with every environment-specific part separated into configuration.
 
 ## License
 
