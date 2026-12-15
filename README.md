@@ -52,7 +52,7 @@ flowchart LR
     G --> H{Approval required?}
     H -->|yes| I[Approval<br/>halted by interrupt]
     I -->|approved| J[Sending]
-    H -->|no| J
+    H -->|no| K
     J --> K[Closure<br/>gate: result, evidence, distillation, judgments]
     K --> L[Report]
     D -.->|dissent| M[Adjudication<br/>halted by interrupt]

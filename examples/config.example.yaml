@@ -1,54 +1,65 @@
 # 設定例（一般化した架空の例です。実在の環境の値ではありません）
-# マルチエージェントオーケストレーターの配線と席の割り当ての例。
+# このファイルは src/config.py の OrchestratorConfig.load() がそのまま読める
+# 形にしてあります。読み込みには PyYAML が必要です（requirements.txt 参照）。
+# ここに無いキーはローダに無視されるため、概念だけのキーは置きません。
 
-# 席の割り当て: 役割名で書き、実装（adapter）は差し替え可能にする
+# データの置き場（省略時はカレントディレクトリ配下の orchestrator-data）
+base_dir: ./orchestrator-data
+
+# 席の割り当て: 役割名で書き、駆動方式（kind）は差し替え可能にする
+# kind は "acp"（Agent Client Protocol を話す外部プロセス）/
+# "command"（プロンプトを受け取る任意のCLI）/ "mock"（プロセス内）のいずれか
 seats:
   organizer:            # 整理席: 計画・走査・束ね
-    adapter: cli-agent-a
-    permission_mode: fixed-by-orchestrator
+    kind: command
+    command: ["agent-cli-a"]
   designer:             # 設計席: 設計・受け入れテスト・教訓の起案
-    adapter: cli-agent-b
-    permission_mode: fixed-by-orchestrator
+    kind: command
+    command: ["agent-cli-b"]
   implementer:          # 実装席: 成果物の実装
-    adapter: cli-agent-c
-    permission_mode: fixed-by-orchestrator
+    kind: command
+    command: ["agent-cli-c"]
   reviewer:             # レビュー席: 新しい文脈で判定する
-    adapter: cli-agent-d
-    fresh_context: true
+    kind: command
+    command: ["agent-cli-d"]
 
-# 段の配線
-stages:
-  remand:
-    mode: fingerprint      # 差し戻しは失敗の指紋で持ち主へ返す
-    fixed_count_limit: null  # 固定回数の上限は置かない
-  approval:
-    required_for: [external_send, payment, irreversible_operation]
-    approver: human        # 承認者は人だけ
-  parallel:
-    packages_enabled: true # 作業包みの層ごとの並列
-    lock_scope: session    # ロックはプロセス全体ではなくセッション単位
+# 段 -> 席の割り当て（段の語彙自体はグラフ側で固定）
+stage_seat:
+  organize: organizer
+  design: designer
+  implement: implementer
+  review: reviewer
+  design_view_1: designer
+  design_view_2: reviewer
+  coverage_note: designer
 
-# 計画が変えてよいもの（関門と証拠の水準は変えられない）
-plan_variability:
-  variable: [stage_mode, producer_seat, research_depth, parallel_width]
-  research_depth_levels: [0, 1, 2, 3]
+# 実装の生産プロファイル: 先頭が既定。段の計画が選び、席が決まる
+producers: [default, deep-work]
+producer_seat:
+  default: implementer
+  deep-work: reviewer
 
-# 自己改善
-self_improvement:
-  capture: append_only       # 捕捉層は追記専用
-  proposal_queue: durable    # 起案は遅延キューへ。閉鎖をブロックしない
-  promotion: evidence_only   # 昇格は裏付け（再発または決定的な検証）でのみ
-  retire_by_age: false       # 時間経過を退役の根拠にしない
+# 外部参照の委譲で席を試す順序
+seat_priority: [implementer, designer, organizer]
 
-# 死活判定
-liveness:
-  mode: progress             # 前進の実測で判定する
-  fixed_timeout_seconds: null
-  signals: [output_update, artifact_update, cpu_activity]
+# 承認の停止対象を判定する語彙（発注文に含まれると承認待ちになる）
+# 既定は英語の送信系マーカーのみ。運用言語に合わせて必ず見直すこと
+approval_markers: [send, publish, post to, dispatch, outbox, email]
 
-# 更新規律
-updates:
-  pin_versions: true
-  auto_update: false
-  telemetry: off
-  require_diff_audit: true   # 差分監査を通してから手動で上げる
+# 席プロセスへ渡さない環境変数（資格情報の形をした名前など）
+forbidden_env: []
+
+# 段ごとの席呼び出しタイムアウト（秒）
+stage_timeouts:
+  organize: 600
+  design: 1200
+  implement: 1800
+  review: 900
+  acceptance_check: 900
+
+# 高速チェックのコマンド（{test} がテストファイル名に置換される）
+# 空リストにすると構造チェック（実在・非空）だけになる
+fast_check_command: ["python3", "-m", "pytest", "-q", "{test}"]
+
+# 受け入れチェックの追加コマンド（空 = その段のコマンド部分は無効）
+acceptance_command: []

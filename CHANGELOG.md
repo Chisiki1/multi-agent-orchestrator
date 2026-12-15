@@ -1,5 +1,12 @@
 # 変更履歴
 
+## 0.3.1
+
+- 状態遷移図とフローチャートを実装の実際の流れに合わせて修正（承認時は送信を経て閉鎖、否認時は送信せず閉鎖して報告。承認不要の場合は送信を飛ばして閉鎖）
+- 設定サンプル（examples/config.example.yaml）を、ローダが実際に読み込めるキーだけで書き直し
+- requirements.txt を実測済みの版で固定（langgraph==1.3.1、langgraph-checkpoint-sqlite==3.1.3、未宣言だった PyYAML==6.0.4 を追加）
+- requirements-dev.txt を追加（既定の高速チェックが使う pytest==9.2.0）
+
 ## 0.3.0
 
 - 英語をデフォルト化: README.md を英語版とし、日本語版は README.ja.md へ。README.en.md は廃止

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+- Fixed the state transition diagram and the flowcharts to match the implemented flow (approved: via sending to closure; denied: closure without sending, then report; no approval required: sending is skipped to closure)
+- Rewrote the configuration example (examples/config.example.yaml) using only the keys the loader actually reads
+- Pinned requirements.txt to measured versions (langgraph==1.3.1, langgraph-checkpoint-sqlite==3.1.3, and added the previously undeclared PyYAML==6.0.4)
+- Added requirements-dev.txt (pytest==9.2.0, used by the default fast check)
+
 ## 0.3.0
 
 - English is now the default: README.md is the English edition and the Japanese edition moved to README.ja.md. README.en.md was removed

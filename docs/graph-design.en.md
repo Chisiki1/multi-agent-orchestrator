@@ -86,7 +86,7 @@ flowchart LR
     H --> I{Approval required?}
     I -->|yes| J[Approval<br/>halted by interrupt]
     J -->|approved| K[Sending]
-    I -->|no| K
+    I -->|no| L
     K --> L[Closure]
     L --> M[Report]
     D -.->|dissent| N[Adjudication<br/>halted by interrupt]
@@ -124,11 +124,11 @@ stateDiagram-v2
     AwaitingAdjudication --> Implementation: adjudication applied
     FinalCollation --> AwaitingApproval: approval-required operation present
     FinalCollation --> Closure: no approval required
-    AwaitingApproval --> Closure: approved
-    AwaitingApproval --> Ended: denied
+    AwaitingApproval --> Sending: approved
+    AwaitingApproval --> Closure: denied (nothing is sent)
+    Sending --> Closure
     Closure --> Report
     Report --> [*]
-    Ended --> [*]
 ```
 
 ## Checkpoints and resume
