@@ -23,6 +23,21 @@ Design rules that this module enforces mechanically:
   no side effects before the interrupt; a resume value whose id does not
   match the pending approval id is never treated as consent, denial words
   win over approval words, and an ambiguous reply denies.
+* Whether approval is required is decided from the order's *declared*
+  operations and destinations (the ``approval_declaration`` fence), never
+  from free-text wording: only an operation kind in the approval-required
+  set, declared as data, stops the unit at the approval interrupt. An
+  order with no declaration requires no approval, and that fact is
+  recorded in the unit state.
+* Closure is decided by an item gate: the order's acceptance items are
+  collated, item by item, against the artifacts and evidence that
+  actually exist, and the collated result (pass / partial / fail) — plus
+  a check that the closure bundle (result, evidence, distillation,
+  judgments) is complete — is what the close node records.
+* There is no changed-lines gate. Change plans are kept as material for
+  planning and verification, but no change is sent back for its size;
+  the scope of a fix is bounded by the scope of the review findings
+  that sent it back (see :func:`check_change_plan`).
 * Checkpointing is the caller's job (see :mod:`runner`): compile the graph
   with a checkpointer and a stable ``thread_id`` and a crashed or paused run
   resumes without re-running completed stages.
@@ -51,10 +66,12 @@ from typing import Annotated, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send, interrupt
 
+import accounting
 import flow
 import live_wiring
 import playbook
 import seats
+import self_improvement
 from config import OrchestratorConfig, get_config
 from flow import (
     DeliverableError,
@@ -175,16 +192,347 @@ def norm_result(v) -> str:
 # approval / adjudication reply parsing
 # --------------------------------------------------------------------------
 
-def needs_approval(text: str, config: OrchestratorConfig | None = None) -> bool:
-    """Whether an order describes an external send and needs the approval stop.
+# --------------------------------------------------------------------------
+# declared operations (approval) and acceptance items (closure gate)
+# --------------------------------------------------------------------------
+#
+# An order may carry a machine-readable declaration fence:
+#
+#     ```approval_declaration
+#     {"operations": [{"kind": "external_send", "destination": "requester"},
+#                      {"kind": "internal"}],
+#      "items": [{"id": "report", "text": "...", "evidence_kinds": ["report"]}]}
+#     ```
+#
+# Approval is judged from that declaration alone — the declared operation
+# kinds and destinations — never from free-text wording or substring
+# markers in the order prose. The vocabulary below ships as code defaults;
+# a deployment may override it through config (see the handover note in
+# the build record): ``approval_required_operations`` (kinds that stop for
+# approval), ``approval_operation_aliases`` (extra exact-token aliases) and
+# ``approval_declaration_fence`` (the fence name). graph.py reads those
+# with getattr defaults, so it runs unchanged when config does not (yet)
+# define them.
 
-    Simple documented rule: an order mentioning any configured send marker
-    (``send``, ``publish``, ``dispatch``, ``outbox``, ...) is an external-send
-    unit. The caller can also force it per unit.
+#: Canonical operation kinds. ``internal`` is the only kind that never
+#: requires approval; an *unknown* declared kind fails closed (approval
+#: required) and is recorded as a declaration problem.
+APPROVAL_REQUIRED_OPERATIONS = ("external_send", "charge", "delete",
+                                "irreversible")
+APPROVAL_INTERNAL_OPERATIONS = ("internal",)
+_OPERATION_ALIASES = {
+    "external_send": "external_send", "send": "external_send",
+    "external": "external_send", "dispatch": "external_send",
+    "publish": "external_send", "email": "external_send",
+    "外部送信": "external_send", "送信": "external_send",
+    "charge": "charge", "payment": "charge", "billing": "charge",
+    "課金": "charge", "支払い": "charge",
+    "delete": "delete", "deletion": "delete", "remove": "delete",
+    "削除": "delete",
+    "irreversible": "irreversible", "irreversible_change": "irreversible",
+    "不可逆変更": "irreversible", "不可逆": "irreversible",
+    "internal": "internal", "internal_work": "internal",
+    "内部作業": "internal", "内部": "internal",
+}
+
+
+def _fenced_json_blocks(text: str, fence: str) -> list[str]:
+    """Raw bodies of every ```<fence> block in ``text``."""
+    pat = re.compile(r"^```" + re.escape(fence) + r"[ \t]*\n(.*?)^```[ \t]*$",
+                     re.S | re.M)
+    return pat.findall(text or "")
+
+
+def _normalize_operation_kind(raw, aliases: dict) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    return aliases.get(raw.strip().lower()) or aliases.get(raw.strip())
+
+
+def parse_approval_declaration(text: str,
+                               config: OrchestratorConfig | None = None) -> dict:
+    """Parse the order's declared operations (and, optionally, its items).
+
+    Returns a record with ``present``, the normalized ``operations`` (each
+    ``{"kind", "destination", "declared_kind"}``), the subset that
+    requires approval, ``requires_approval``, any ``problems``, and the
+    declaration's acceptance ``items`` (unnormalized; see
+    :func:`parse_acceptance_items`). No declaration at all is a valid,
+    recorded outcome: ``present`` is False and nothing requires approval.
+    A declaration that is present but malformed fails closed.
     """
     cfg = config or get_config()
-    low = (text or "").lower()
-    return any(m.lower() in low for m in cfg.approval_markers)
+    fence = str(getattr(cfg, "approval_declaration_fence",
+                        "approval_declaration") or "approval_declaration")
+    required = tuple(getattr(cfg, "approval_required_operations",
+                             APPROVAL_REQUIRED_OPERATIONS)
+                     or APPROVAL_REQUIRED_OPERATIONS)
+    aliases = dict(_OPERATION_ALIASES)
+    for k, v in (getattr(cfg, "approval_operation_aliases", None) or {}).items():
+        aliases[str(k).strip().lower()] = str(v)
+    out: dict = {"present": False, "fence": fence, "operations": [],
+                 "approval_operations": [], "requires_approval": False,
+                 "problems": [], "items": []}
+    blocks = _fenced_json_blocks(text or "", fence)
+    if not blocks:
+        return out
+    out["present"] = True
+    if len(blocks) > 1:
+        out["problems"].append("multiple approval declaration blocks")
+        out["requires_approval"] = True
+        return out
+    try:
+        obj = json.loads(blocks[0])
+    except (ValueError, TypeError) as e:
+        out["problems"].append(f"approval declaration JSON invalid: {e}")
+        out["requires_approval"] = True
+        return out
+    if not isinstance(obj, dict):
+        out["problems"].append("approval declaration must be a JSON object")
+        out["requires_approval"] = True
+        return out
+    raw_ops = obj.get("operations")
+    if raw_ops is None and obj.get("operation") is not None:
+        raw_ops = [obj.get("operation")]
+    if raw_ops is None:
+        raw_ops = []
+    if not isinstance(raw_ops, list):
+        out["problems"].append("approval declaration operations must be a list")
+        out["requires_approval"] = True
+        return out
+    for i, entry in enumerate(raw_ops):
+        if isinstance(entry, str):
+            entry = {"kind": entry}
+        if not isinstance(entry, dict):
+            out["problems"].append(f"operation[{i}] must be an object")
+            continue
+        kind = _normalize_operation_kind(entry.get("kind"), aliases)
+        dest = entry.get("destination", entry.get("to", entry.get("target")))
+        if kind is None:
+            out["problems"].append(
+                f"operation[{i}] kind not in the declared vocabulary: "
+                f"{entry.get('kind')!r}")
+            kind = str(entry.get("kind") or "unknown")
+            needs = True  # unknown declared kinds fail closed
+        else:
+            needs = kind in required
+            if needs and not (isinstance(dest, str) and dest.strip()):
+                out["problems"].append(
+                    f"operation[{i}] ({kind}) declares no destination")
+        rec = {"kind": kind,
+               "destination": dest if isinstance(dest, str) else None,
+               "declared_kind": entry.get("kind")}
+        out["operations"].append(rec)
+        if needs:
+            out["approval_operations"].append(rec)
+    items = obj.get("items", obj.get("acceptance_items"))
+    if isinstance(items, list):
+        out["items"] = items
+    elif items is not None:
+        out["problems"].append("approval declaration items must be a list")
+    out["requires_approval"] = bool(out["approval_operations"]) \
+        or bool(out["problems"] and not out["operations"])
+    return out
+
+
+def needs_approval(text: str, config: OrchestratorConfig | None = None) -> bool:
+    """Whether the order's *declared* operations need the approval stop.
+
+    Declaration-based only: an approval-required operation kind (external
+    send, charge, delete, irreversible change) must appear as data in the
+    order's ``approval_declaration`` fence. Free-text wording never makes
+    a unit require approval, and an order with no declaration requires
+    none. The caller can also force approval per unit (the ``requires_
+    approval`` state field, OR-ed in at intake).
+    """
+    return bool(parse_approval_declaration(text, config)["requires_approval"])
+
+
+def _normalize_acceptance_item(raw, idx: int) -> dict | None:
+    if isinstance(raw, str):
+        text = raw.strip()
+        return {"id": f"item-{idx}", "text": text} if text else None
+    if not isinstance(raw, dict):
+        return None
+    text = str(raw.get("text") or raw.get("title")
+               or raw.get("description") or "").strip()
+    if not text:
+        return None
+    item = {"id": str(raw.get("id") or raw.get("key") or f"item-{idx}"),
+            "text": text}
+    for key in ("evidence_kinds", "evidence_paths"):
+        val = raw.get(key)
+        if isinstance(val, list):
+            item[key] = [str(v) for v in val]
+    if raw.get("required") is False:
+        item["required"] = False
+    return item
+
+
+def parse_acceptance_items(text: str,
+                           declaration: dict | None = None) -> list[dict]:
+    """Read the order's acceptance items for the closure item gate.
+
+    Sources, in order: the approval declaration's ``items`` list, an
+    ``acceptance_items`` / ``items`` JSON fence, then the list items under
+    an acceptance heading (a Markdown heading mentioning acceptance /
+    到達条件 / 受け入れ条件) in the order prose. Item *lists* are read
+    mechanically; free prose is never split into items.
+    """
+    decl_items = (declaration or {}).get("items") or []
+    items = [it for it in
+             (_normalize_acceptance_item(r, i + 1)
+              for i, r in enumerate(decl_items)) if it]
+    if items:
+        return items
+    for fence in ("acceptance_items", "items"):
+        for body in _fenced_json_blocks(text or "", fence):
+            try:
+                obj = json.loads(body)
+            except (ValueError, TypeError):
+                continue
+            raw_list = obj.get("items") if isinstance(obj, dict) else obj
+            if isinstance(raw_list, list):
+                items = [it for it in
+                         (_normalize_acceptance_item(r, i + 1)
+                          for i, r in enumerate(raw_list)) if it]
+                if items:
+                    return items
+    lines = (text or "").splitlines()
+    in_section = False
+    found: list[dict] = []
+    for line in lines:
+        if re.match(r"^#{1,6}\s", line) or re.match(r"^\*\*.+\*\*\s*$", line):
+            low = line.lower()
+            in_section = ("acceptance" in low or "到達条件" in line
+                          or "受け入れ条件" in line)
+            continue
+        if not in_section:
+            continue
+        m = re.match(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.+?)\s*$", line)
+        if m and m.group(1).strip():
+            found.append({"id": f"item-{len(found) + 1}",
+                          "text": m.group(1).strip()})
+    return found
+
+
+def _artifact_resolves(r) -> bool:
+    """An artifact reference resolves when its file exists and, when the
+    reference carries a sha256, the file still hashes to it."""
+    if not isinstance(r, dict) or not r.get("path"):
+        return False
+    p = Path(os.path.expanduser(str(r["path"])))
+    if not p.is_file():
+        return False
+    sha = r.get("sha256")
+    return not sha or sha256_file(p) == str(sha).lower()
+
+
+def evaluate_acceptance_items(items: list, artifacts: list,
+                              final_result: str | None) -> dict:
+    """Collate acceptance items, one by one, against facts on disk.
+
+    An item that declares its own evidence (``evidence_paths`` /
+    ``evidence_kinds``) is reached only when that evidence exists and
+    resolves. An item without declared evidence is reached when the unit
+    passed its final check and at least one artifact resolves — the
+    item's ``basis`` records which rule decided it, so the verdict is
+    auditable rather than asserted.
+
+    Result: all items reached and the final check passed -> ``pass``;
+    a major shortfall — no artifacts/evidence at all, or a failed unit
+    in which nothing was reached — -> ``fail``; any other shortfall
+    (some items unreached while work product exists) -> ``partial``.
+    With no items the gate does not decide (``result`` is None).
+    """
+    arts = list(artifacts or [])
+    resolving = [r for r in arts if _artifact_resolves(r)]
+    evaluated: list[dict] = []
+    for item in items or []:
+        ev = dict(item)
+        paths = item.get("evidence_paths") or []
+        kinds = item.get("evidence_kinds") or []
+        if paths:
+            ok = all(Path(os.path.expanduser(p)).is_file() for p in paths)
+            ev["basis"] = "evidence_paths"
+        elif kinds:
+            ok = any(r.get("kind") in kinds and _artifact_resolves(r)
+                     for r in arts)
+            ev["basis"] = "evidence_kinds"
+        else:
+            ok = final_result == "pass" and bool(resolving)
+            ev["basis"] = "unit_passed_with_artifacts"
+        ev["reached"] = bool(ok)
+        ev["major"] = item.get("required") is not False
+        evaluated.append(ev)
+    total = len(evaluated)
+    reached = sum(1 for e in evaluated if e["reached"])
+    major_missed = [e for e in evaluated if not e["reached"] and e["major"]]
+    if total == 0:
+        result = None
+    elif reached == total and final_result == "pass":
+        result = "pass"
+    elif not resolving or (reached == 0 and final_result != "pass") \
+            or (major_missed and final_result == "fail" and reached == 0):
+        # Major shortfall: no deliverable/evidence at all, or a failed
+        # unit in which nothing was reached.
+        result = "fail"
+    else:
+        result = "partial"
+    return {"items": evaluated, "total": total, "reached": reached,
+            "result": result}
+
+
+def check_closure_bundle(closure: dict, *,
+                         distillation: str | None = None) -> dict:
+    """Check the closure bundle the README claims: result, verification
+    evidence, distillation and judgments must all be in place.
+
+    ``distillation`` is the caller-supplied status of the self-improvement
+    capture for this closure (``"recorded"`` when the close node runs the
+    capture wiring, ``"disabled"`` when improvement was explicitly turned
+    off for the orchestrator, ``"error"`` when capture failed). Returns
+    ``{"ok", "problems", "checks"}``; the close node downgrades its
+    recorded result when this is not ok instead of writing the record
+    unconditionally.
+    """
+    problems: list[str] = []
+    checks: dict = {}
+    result = closure.get("closure_result") or closure.get("final_result")
+    checks["result"] = bool(result)
+    if not result:
+        problems.append("closure has no result")
+    arts = list(closure.get("artifacts") or [])
+    # Artifact lists accumulate one reference per round; a superseded
+    # reference (same path, older hash) is history, not evidence. The
+    # evidence check therefore judges the *latest* reference per path.
+    latest_by_path: dict = {}
+    for r in arts:
+        if isinstance(r, dict) and r.get("path"):
+            latest_by_path[str(r["path"])] = r
+    current = list(latest_by_path.values())
+    resolving = [r for r in current if _artifact_resolves(r)]
+    checks["evidence"] = bool(current) and len(resolving) == len(current)
+    if not arts:
+        problems.append("closure has no evidence artifacts")
+    elif not checks["evidence"]:
+        problems.append("closure evidence artifacts do not all resolve")
+    gate = closure.get("acceptance_gate") or {}
+    checks["items_collated"] = "result" in gate
+    if not checks["items_collated"]:
+        problems.append("acceptance items were not collated at closure")
+    checks["distillation"] = distillation in ("recorded", "disabled")
+    if distillation == "error":
+        problems.append("distillation capture failed at closure")
+    elif not checks["distillation"]:
+        problems.append("distillation status not recorded at closure")
+    judgments = ("adjudications" in closure
+                 and (closure.get("review_result") is not None
+                      or result == "fail"))
+    checks["judgments"] = bool(judgments)
+    if not judgments:
+        problems.append("closure judgments (review / adjudications) missing")
+    return {"ok": not problems, "problems": problems, "checks": checks}
 
 
 def parse_decision(text, config: OrchestratorConfig | None = None) -> str:
@@ -554,25 +902,32 @@ def count_changed_lines(before: str | None, after: str | None) -> int:
     return total
 
 
-def check_change_plan(plan, changed_lines: int,
+def check_change_plan(plan, changed_lines: int | None = None,
                       threshold: int | None = None) -> list[str]:
-    """Problems with the change plan when a change is over the split threshold.
+    """Structural problems with a change plan, when one was supplied.
 
-    A change larger than the threshold must arrive with a plan of at least
-    two steps, each with a summary and a non-empty path list — otherwise the
-    implementer is asked to split the work instead of landing one huge diff.
+    The changed-lines gate is removed: a plan is never *required* because
+    of a change's size, and no change is sent back for exceeding a line
+    threshold (the ``changed_lines`` / ``threshold`` arguments are kept
+    only so existing callers keep working; they no longer decide
+    anything). The plan itself stays as material — the design stage reads
+    it and verification may use it — so a plan that *is* supplied is still
+    validated structurally: an object whose steps each carry a summary
+    and a non-empty path list.
+
+    Successor rule, in place of the size gate: the scope of a fix is
+    bounded by the scope of the review findings that sent the work back.
+    Those findings travel to the implement stage in its request text (see
+    ``Orchestrator._review_feedback_block``), which is what keeps a
+    remand narrow — not a line count.
     """
-    cfg = get_config()
-    limit = cfg.diff_split_threshold if threshold is None else threshold
-    if changed_lines <= limit:
-        return []
     if plan is None:
-        return ["change plan required for a large change (>= 2 steps)"]
+        return []
     if not isinstance(plan, dict):
         return ["change plan must be a JSON object"]
     steps = plan.get("steps")
-    if not isinstance(steps, list) or len(steps) < 2:
-        return ["change plan needs at least 2 steps"]
+    if not isinstance(steps, list) or not steps:
+        return ["change plan needs at least 1 step"]
     problems: list[str] = []
     for i, step in enumerate(steps):
         if not isinstance(step, dict):
@@ -899,6 +1254,14 @@ class GState(TypedDict, total=False):
     thread: str
     stage: str
     requires_approval: bool
+    approval_declaration: dict
+    acceptance_items: list
+    closure_result: str
+    deliverable_hashes: dict
+    unchanged_detections: list
+    residual_items: list
+    deferrals: list
+    premise_errors: list
     deliverable: dict
     impl_dir: str
     outbox_dir: str
@@ -978,6 +1341,9 @@ def initial_state(unit_dir: Path, order_path: Path, thread: str,
         "escalated_category": "", "adjudication": {}, "adjudications": [],
         "acceptance_result": "", "implement_result": "", "change_sizes": [],
         "coverage": {},
+        "approval_declaration": {}, "acceptance_items": [],
+        "closure_result": "", "deliverable_hashes": {},
+        "unchanged_detections": [],
     }
 
 
@@ -996,7 +1362,13 @@ class Orchestrator:
 
     def __init__(self, run: Path, order_path: Path, order_text: str,
                  cleanup_stale: bool = False, improvement: bool = True,
-                 acceptance_stage: bool = False, mock_handler=None) -> None:
+                 acceptance_stage: bool = True, mock_handler=None) -> None:
+        # The acceptance_check stage is part of the standard gate path and
+        # is enabled by default, so the gate level does not depend on how
+        # the graph was launched. Passing acceptance_stage=False remains
+        # possible only as an explicit, recorded opt-out for a caller that
+        # deliberately runs a reduced gate (the report's gate-path check
+        # then records acceptance as disabled).
         self.mock_handler = mock_handler
         self.cfg = get_config()
         self.run = Path(run)
@@ -1281,10 +1653,22 @@ class Orchestrator:
                     out["failure_history"] = hist
                 else:
                     hist = list(s.get("failure_history") or [])
+                    # Unchanged round trips route on the normalized
+                    # unchanged fingerprint (flow.unchanged_fingerprint),
+                    # so the subjects are the unchanged deliverable paths,
+                    # not the varying rejection batch.
+                    unchanged_subjects = None
+                    if new[-1].get("reason_class") in (
+                            "live_unchanged", "unchanged", "no_change"):
+                        det_paths = (out.get("unchanged_detections")
+                                     or [{}])[-1].get("paths") or []
+                        if det_paths:
+                            unchanged_subjects = list(det_paths)
                     routed = route_failure(
                         last_cat, subjects or [last_cat],
                         history=hist,
-                        reason_class=new[-1].get("reason_class"))
+                        reason_class=new[-1].get("reason_class"),
+                        unchanged_subjects=unchanged_subjects)
                     hist.append({"fingerprint": routed["fingerprint"],
                                  "sent_to": routed["next"]})
                     out["next_on_fail"] = routed["next"]
@@ -1421,6 +1805,70 @@ class Orchestrator:
             return "\n" + format_feedback_block(reason, fb) + "\n"
         return f"\nPrevious rejection reason class: {reason}. Fix it.\n"
 
+    def _review_feedback_block(self, s: GState) -> str:
+        """The remand wiring for the implement stage: the latest review
+        rejection's findings *and* where the review and the design live.
+
+        A remand is only actionable when the seat that redoes the work
+        receives, in its own request text, (1) what the review found,
+        (2) the review artifact to read, and (3) the design document's
+        location. This block is appended to the implement request
+        whenever the most recent rejection came from review (or carries
+        review feedback); the generic last-rejection block alone did not
+        name the review or design locations.
+        """
+        rejs = [r for r in (s.get("rejections") or []) if isinstance(r, dict)]
+        review_rejs = [r for r in rejs if r.get("stage") == "review"]
+        if not review_rejs:
+            return ""
+        last = review_rejs[-1]
+        # Only wire it when the review rejection is the latest remand the
+        # implement stage is answering (a later fast/final-check rejection
+        # is already covered by _feedback_extra).
+        if rejs and rejs[-1] is not last and \
+                rejs[-1].get("stage") not in ("review",):
+            return ""
+        review_ref = latest(s.get("artifacts") or [], "review")
+        design_ref = latest(s.get("artifacts") or [], "design")
+        lines = ["", "Review findings that sent this work back "
+                 "(fix scope: these findings only):"]
+        fb = last.get("feedback")
+        if isinstance(fb, dict):
+            lines.append(format_feedback_block(
+                last.get("reason_class") or "review", fb).rstrip())
+        else:
+            lines.append(f"Reason class: {last.get('reason_class')}")
+        for prob in last.get("problems") or []:
+            lines.append(f"- {prob}")
+        if review_ref:
+            lines.append(f"Review document (read it): {review_ref.get('path')}")
+        if design_ref:
+            lines.append(f"Design document (the design to implement): "
+                         f"{design_ref.get('path')}")
+        lines.append("")
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _reference_block(s: GState) -> str:
+        """Artifact references handed from the evidence stages to review.
+
+        The review seat judges the implementation against the plan, the
+        design, the tests and the acceptance evidence — so those
+        references (paths, as recorded in state) are listed explicitly in
+        its request text instead of leaving the seat to guess locations
+        from the implementation directory alone.
+        """
+        arts = s.get("artifacts") or []
+        lines = []
+        for kind, label in (("plan", "Plan"), ("design", "Design"),
+                            ("tests", "Tests"),
+                            ("acceptance_log", "Acceptance evidence"),
+                            ("coverage", "Coverage map")):
+            r = latest(arts, kind)
+            if r:
+                lines.append(f"{label}: {r.get('path')}")
+        return ("\n".join(lines) + "\n") if lines else ""
+
     def _run_check_command(self, cwd: Path, test_name: str) -> tuple[bool, str]:
         stem = test_name[:-3] if test_name.endswith(".py") else test_name
         cmd = [a.replace("{test}", test_name).replace("{test_module}", stem)
@@ -1485,7 +1933,18 @@ class Orchestrator:
     # ---- nodes ---------------------------------------------------------------
     def intake(self, s: GState) -> dict:
         order = self.order_path.read_text(encoding="utf-8")
-        req = bool(s.get("requires_approval")) or needs_approval(order, self.cfg)
+        # Approval is decided from the declared operations/destinations
+        # only. With no declaration the record says so explicitly
+        # (present=False) and no approval is required; the caller's
+        # per-unit force flag still wins.
+        declaration = parse_approval_declaration(order, self.cfg)
+        req = bool(s.get("requires_approval")) or bool(
+            declaration["requires_approval"])
+        acceptance_items = parse_acceptance_items(order, declaration)
+        if declaration["problems"]:
+            self.log_event(s.get("thread", "?"), "intake",
+                           "approval_declaration_problems",
+                           problems=declaration["problems"])
         baseline = dict(s.get("deliverable_baseline") or {})
         try:
             decl = find_deliverable(order)
@@ -1515,6 +1974,8 @@ class Orchestrator:
             "order_deliverable": decl,
             "deliverable_baseline": baseline,
             "requires_approval": req,
+            "approval_declaration": declaration,
+            "acceptance_items": acceptance_items,
             "unit_type": unit_type,
             "unit_type_source": unit_type_source,
             "stage": "intake",
@@ -1848,9 +2309,16 @@ class Orchestrator:
         """Verify what an implement seat actually produced.
 
         The declaration (or, for undeclared code deliverables, discovery in
-        the implement dir) fixes the expected paths. Missing paths, an
-        over-threshold change without a plan, and a modified test file are
-        all rejections — the seat's own claim of success is never trusted.
+        the implement dir) fixes the expected paths. Missing paths and a
+        modified test file are rejections — the seat's own claim of
+        success is never trusted. The change's *size* is not a rejection
+        ground (the changed-lines gate was removed; change sizes are
+        still measured and recorded as material). A round whose outputs
+        are byte-identical to the previous implement round's is counted
+        as an unchanged round-trip: it is recorded as a ``live_unchanged``
+        rejection, so the failure-fingerprint history in ``_postprocess``
+        picks it up and the routing/escalation ladder applies to it
+        exactly like any other repeated failure.
         """
         thread = s["thread"]
         decl, missing, existing = self._deliverable_paths(s)
@@ -1889,22 +2357,48 @@ class Orchestrator:
             total_changed += n
             sizes.append({"path": p, "changed_lines": n})
         out["change_sizes"] = list(s.get("change_sizes") or []) + sizes
-        if out.get("implement_result") != "rejected":
-            plan_problems = check_change_plan(s.get("change_plan"), total_changed,
-                                              self.cfg.diff_split_threshold)
-            if plan_problems:
-                rejections.append({
-                    "reason_class": "split_required", "stage": "implement",
-                    "round": rnd, "problems": plan_problems,
-                    "feedback": normalize_feedback(
-                        {"what": f"change of {total_changed} lines without an "
-                                 "adequate change plan: "
-                                 + "; ".join(plan_problems),
-                         "fix": "split the change into a change plan of at "
-                                "least two steps, or shrink the change"},
-                        "split_required", "change too large"),
-                })
-                out["implement_result"] = "split_required"
+        # Material only: a supplied change plan is still validated
+        # structurally, and its problems are logged — but no result here
+        # depends on the plan or on total_changed. (Successor to the
+        # removed size gate: a fix's scope is bounded by the review
+        # findings that sent it back, wired into the implement request
+        # by _review_feedback_block.)
+        plan_problems = check_change_plan(s.get("change_plan"))
+        if plan_problems:
+            self.log_event(thread, "implement", "change_plan_problems",
+                           round=rnd, problems=plan_problems,
+                           changed_lines=total_changed)
+        # Unchanged round-trip detection: compare this round's deliverable
+        # hashes with the previous implement round's snapshot. Identical
+        # outputs after a remand mean the round changed nothing.
+        current_hashes = {p: sha256_file(Path(p)) for p in existing}
+        out["deliverable_hashes"] = current_hashes
+        previous_hashes = s.get("deliverable_hashes") or {}
+        if previous_hashes and current_hashes \
+                and previous_hashes == current_hashes \
+                and out.get("implement_result") != "rejected":
+            fp = failure_fingerprint(
+                classify_reason("live_unchanged"), ["live_unchanged"])
+            detections = list(s.get("unchanged_detections") or []) + [{
+                "round": rnd, "fingerprint": fp,
+                "reason_class": "live_unchanged",
+                "paths": sorted(current_hashes),
+            }]
+            out["unchanged_detections"] = detections
+            rejections.append({
+                "reason_class": "live_unchanged", "stage": "implement",
+                "round": rnd,
+                "problems": ["deliverables unchanged from the previous "
+                             "implement round"],
+                "fingerprint": fp,
+                "feedback": normalize_feedback(
+                    {"what": "the implement round produced byte-identical "
+                             "deliverables after a remand",
+                     "fix": "change the implementation to address the "
+                            "findings that sent the work back"},
+                    "live_unchanged", "implementation unchanged"),
+            })
+            out["implement_result"] = "rejected"
         tests_ref = latest(s.get("artifacts") or [], "tests")
         if tests_ref:
             local_test = d / Path(tests_ref["path"]).name
@@ -1939,7 +2433,7 @@ class Orchestrator:
         plan_ref = latest(s.get("artifacts") or [], "plan")
         lesson_block = self._lesson_block(s, "implement")
         hblock, hbegin = self._handoff_begin(s, "implement", rnd, d)
-        extra = self._feedback_extra(s)
+        extra = self._feedback_extra(s) + self._review_feedback_block(s)
         decl = s.get("deliverable") or {}
         decl_paths = [os.path.expanduser(p) for p in decl.get("paths") or []]
 
@@ -1998,11 +2492,15 @@ class Orchestrator:
         rnd = int(s.get("impl_round", 0)) + 1
         d = self._dir(thread, "implement", rnd) / f"pkg_{pid}"
         d.mkdir(parents=True, exist_ok=True)
+        design_ref = latest(s.get("artifacts") or [], "design")
         prompt = (
             "You are the implement-stage seat working on one work package.\n"
             f"Working directory: {d}\n"
             f"Package: {json.dumps(pkg, ensure_ascii=False)}\n"
-            "Implement exactly this package: write the files listed in "
+            + (f"Design document: {design_ref.get('path')}\n"
+               if design_ref else "")
+            + self._feedback_extra(s) + self._review_feedback_block(s)
+            + "Implement exactly this package: write the files listed in "
             "\"paths\" and make the tests listed in \"tests\" pass. Do not "
             "touch other packages' paths.\n"
             "Reply with exactly: DONE implement_package"
@@ -2079,7 +2577,8 @@ class Orchestrator:
         return out
 
     def acceptance_check(self, s: GState) -> dict:
-        """Optional acceptance stage between fast_check and review.
+        """Acceptance stage between fast_check and review (enabled by
+        default in the graph; see ``Orchestrator.__init__``).
 
         Mechanical, not a seat: the design's tests are re-run class by
         class over the deliverable (split-test runner with its own ledger),
@@ -2147,6 +2646,7 @@ class Orchestrator:
         lesson_block = self._lesson_block(s, "review")
         hblock, hbegin = self._handoff_begin(s, "review", rnd, d)
         extra = self._feedback_extra(s)
+        references = self._reference_block(s)
 
         def call_seat(instructions):
             default = (
@@ -2155,6 +2655,7 @@ class Orchestrator:
                 f"Working directory: {d}\n"
                 f"Inputs: order {self.order_path} / implementation directory "
                 f"{impl_dir}\n"
+                f"{references}"
                 f"{extra}{instructions}\n"
                 f"Review the implementation against the order and the design. "
                 f"Write the review to {review_path}, ending with a JSON object "
@@ -2285,6 +2786,9 @@ class Orchestrator:
             "approval_id": aid,
             "thread": s["thread"],
             "unit_id": s["unit_id"],
+            "declared_operations": list(
+                (s.get("approval_declaration") or {}).get(
+                    "approval_operations") or []),
             "what": "external dispatch of the unit's deliverable set "
                     "(simulated; no real external communication)",
             "where": outbox,
@@ -2399,25 +2903,143 @@ class Orchestrator:
             self._accept_artifacts(s, decl)
         return out
 
+    def _accounting_block(self, s: GState) -> dict:
+        """Time accounting for the closure record (integration wiring).
+
+        Builds the event list the accounting module consumes from the
+        records this unit actually produced: the stage timeline (start /
+        end events for this thread), the state's rejections, and its
+        unchanged detections.  When no timeline exists, the per-stage
+        cost log stands in as bare completed segments.  The efficiency
+        and seat-performance captures are enriched here — the accounting
+        module itself knows no unit — with the capture flow's source and
+        unit-type fields, so :func:`proposer.extract_findings` can carry
+        them into the self-improvement capture at close time.
+        """
+        thread = s.get("thread")
+        events: list[dict] = []
+        try:
+            for line in self.events_path.read_text(
+                    encoding="utf-8").splitlines():
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if rec.get("thread") != thread:
+                    continue
+                if rec.get("event") not in ("start", "end"):
+                    continue
+                events.append({"stage": rec.get("stage"),
+                               "kind": rec.get("event"),
+                               "t": rec.get("t"),
+                               "seconds": rec.get("seconds"),
+                               "seat": rec.get("seat")})
+        except OSError:
+            events = []
+        if not events:
+            for entry in s.get("cost_log") or []:
+                if isinstance(entry, dict) and entry.get("stage"):
+                    events.append(dict(entry))
+        for r in s.get("rejections") or []:
+            if isinstance(r, dict) and r.get("stage"):
+                events.append({
+                    "stage": r.get("stage"), "kind": "rejection",
+                    "reason": r.get("reason_class")
+                    or r.get("reason_category"),
+                    "seat": self.cfg.stage_seat.get(r.get("stage"))})
+        for d in s.get("unchanged_detections") or []:
+            if isinstance(d, dict):
+                events.append({"stage": "implement", "kind": "unchanged"})
+        summary = accounting.summarize_time_accounting(events)
+        efficiency = accounting.detect_efficiency(summary)
+        seat_perf = accounting.summarize_seat_performance(events)
+        uid = s.get("unit_id")
+        unit_type = s.get("unit_type") or ""
+        captures: list[dict] = []
+        for cap in (efficiency.get("captures") or []) + \
+                (seat_perf.get("captures") or []):
+            cap = dict(cap)
+            cap["sources"] = [{"unit_id": uid}] if uid else []
+            cap["unit_types"] = [unit_type] if unit_type else []
+            captures.append(cap)
+        residual_items = list(s.get("residual_items")
+                              or s.get("deferrals") or [])
+        residual_audit = self_improvement.audit_residual_ownership(
+            residual_items)
+        premise_records = list(s.get("premise_errors") or []) + [
+            r for r in (s.get("rejections") or [])
+            if isinstance(r, dict) and (r.get("kind") == "premise_error"
+                                        or r.get("premise_error"))]
+        repair_ticket = self_improvement.build_repair_ticket(
+            premise_records, unit=str(uid or ""))
+        block = dict(summary)
+        block.update({
+            "efficiency": efficiency,
+            "seat_performance": seat_perf,
+            "captures": captures,
+            "residual_ownership": residual_audit,
+            "repair_ticket": repair_ticket,
+        })
+        return block
+
     def close(self, s: GState) -> dict:
         thread = s["thread"]
         unit_dir = Path(s.get("unit_dir") or self.run)
+        stage_result = s.get("final_result") or "fail"
+        artifacts = list(s.get("artifacts") or [])
+        # Item gate: the order's acceptance items, collated item by item
+        # against the artifacts/evidence that actually exist, decide the
+        # closure result. With no declared items the stage result stands.
+        item_gate = evaluate_acceptance_items(
+            list(s.get("acceptance_items") or []), artifacts, stage_result)
+        closure_result = item_gate["result"] or (
+            "pass" if stage_result == "pass" else "fail")
+        # Accounting + residual-ownership collation (integration wiring):
+        # ownerless residual items keep a passing closure from standing.
+        accounting_block = self._accounting_block(s)
+        residual_audit = accounting_block["residual_ownership"]
+        if not residual_audit["ok"] and closure_result == "pass":
+            closure_result = "partial"
         closure = {
             "unit_id": s.get("unit_id"),
             "thread": thread,
             "unit_type": s.get("unit_type"),
-            "final_result": s.get("final_result") or "fail",
+            "final_result": closure_result,
+            "stage_final_result": stage_result,
+            "closure_result": closure_result,
+            "acceptance_gate": item_gate,
+            "approval_declaration": s.get("approval_declaration") or {},
             "review_result": s.get("review_result"),
             "fast_check_result": s.get("fast_check_result"),
+            "acceptance_result": s.get("acceptance_result"),
             "approval_decision": s.get("approval_decision"),
             "dispatch_path": s.get("dispatch_path"),
             "rejections": list(s.get("rejections") or []),
             "objections": list(s.get("objections") or []),
             "adjudications": list(s.get("adjudications") or []),
-            "artifacts": list(s.get("artifacts") or []),
+            "artifacts": artifacts,
+            "unchanged_detections": list(s.get("unchanged_detections") or []),
             "cost": summarize_cost(s.get("cost_log") or []),
+            "accounting": accounting_block,
+            "residual_items": list(s.get("residual_items")
+                                    or s.get("deferrals") or []),
+            "residual_ownership": residual_audit,
+            "repair_ticket": accounting_block["repair_ticket"],
             "closed_at": time.time(),
         }
+        # Closure-bundle collation (result / evidence / distillation /
+        # judgments) runs *before* the record is written, and a bundle
+        # that does not check out downgrades the recorded result instead
+        # of letting an unconditional write claim a clean closure.
+        distillation = "recorded" if self.improvement else "disabled"
+        bundle = check_closure_bundle(closure, distillation=distillation)
+        if not bundle["ok"] and closure_result == "pass":
+            closure_result = "partial" if item_gate["reached"] \
+                or any(_artifact_resolves(r) for r in artifacts) else "fail"
+            closure["closure_result"] = closure_result
+            closure["final_result"] = closure_result
+            bundle = check_closure_bundle(closure, distillation=distillation)
+        closure["closure_gate"] = bundle
         closure_path = unit_dir / "closure.json"
         if self.improvement:
             try:
@@ -2428,11 +3050,25 @@ class Orchestrator:
             except Exception as e:  # noqa: BLE001 - capture must not fail close
                 log(f"self-improvement close_unit: error {type(e).__name__}: {e}")
                 write_json(closure_path, closure)
+            if closure.get("improvement_status") == "error":
+                # Distillation itself failed: the bundle no longer checks
+                # out, so correct the record (result + gate) rather than
+                # leaving the pre-capture verdict on file.
+                bundle = check_closure_bundle(closure, distillation="error")
+                closure["closure_gate"] = bundle
+                if closure["closure_result"] == "pass":
+                    closure["closure_result"] = "partial"
+                    closure["final_result"] = "partial"
+                    closure_result = "partial"
+                write_json(closure_path, closure)
         else:
             write_json(closure_path, closure)
         self.log_event(thread, "close", "closed",
-                       final_result=closure["final_result"])
+                       final_result=closure["final_result"],
+                       closure_gate_ok=bundle["ok"])
         return {"stage": "close", "closure": closure,
+                "closure_result": closure["closure_result"],
+                "final_result": closure["final_result"],
                 "cost": closure["cost"]}
 
     def report(self, s: GState) -> dict:
@@ -2462,6 +3098,12 @@ class Orchestrator:
                        f"rejections={len(s.get('rejections') or [])}, "
                        f"adjudications={len(s.get('adjudications') or [])}",
             "final_result": s.get("final_result") or "fail",
+            "closure_result": (s.get("closure") or {}).get("closure_result"),
+            "acceptance_gate": (s.get("closure") or {}).get("acceptance_gate"),
+            "closure_gate": (s.get("closure") or {}).get("closure_gate"),
+            "accounting": (s.get("closure") or {}).get("accounting"),
+            "residual_ownership": (s.get("closure") or {}).get(
+                "residual_ownership"),
             "review_result": s.get("review_result"),
             "approval_decision": s.get("approval_decision"),
             "dispatch_path": s.get("dispatch_path"),
@@ -2584,7 +3226,10 @@ def build_graph(orch: Orchestrator):
         "close": orch.close, "report": orch.report,
         "adjudicate": orch.adjudicate,
     }
-    if orch.acceptance_stage:
+    # acceptance_check is in the graph by default; only an explicit
+    # acceptance_stage=False on the orchestrator removes it.
+    acceptance_enabled = getattr(orch, "acceptance_stage", True)
+    if acceptance_enabled:
         nodes["acceptance_check"] = orch.acceptance_check
     for name, fn in nodes.items():
         g.add_node(name, orch._trace(name, fn))
@@ -2604,7 +3249,7 @@ def build_graph(orch: Orchestrator):
         {"fast_check": "fast_check", "close": "close",
          "organize": "organize", "implement": "implement",
          "design": "design", "adjudicate": "adjudicate"})
-    if orch.acceptance_stage:
+    if acceptance_enabled:
         def fast_route(s):
             r = orch.route_fast_check(s)
             return "acceptance_check" if r == "review" else r

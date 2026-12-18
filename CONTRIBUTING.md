@@ -50,6 +50,8 @@ Both run with mock seats and need no external service. A change is ready to prop
 - **Keep contributions generalized.** Do not include real personal names, email addresses, internal identifiers, the configuration or operational records of a specific deployment, or measured values from a specific environment. Examples must be fictional and marked as such.
 - **Versions of dependencies stay pinned and audited.** Follow the update policy in [docs/update-policy.en.md](docs/update-policy.en.md) when proposing a dependency change.
 
+- **Requests that need approval carry a declaration.** Add an `approval_declaration` fence to the request text declaring each operation's kind and destination; approval is judged from that declaration alone. When replying to an approval or adjudication prompt, include the pending item's identifier exactly as shown — replies without it are not consumed.
+
 ## License
 
 By contributing, you agree that your contributions are licensed under the MIT License, the same license as this repository.

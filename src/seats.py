@@ -19,20 +19,29 @@ prompt -> shutdown, and the whole process tree is reaped afterwards.
 The timeout defaults in this module (600 s per call, 120 s for ACP
 connect/session setup) are initial values: callers pass explicit timeouts
 (the graph passes its per-stage configuration), and a deployment tunes
-them to its seats.
+them to its seats.  A call's timeout is a hard cap, not the cutoff by
+itself: progress evidence (output, transcript growth, files changing
+under the working directory) extends a call up to the cap, and a call
+with no evidence for the configured idle interval is cut early.  A seat
+may also declare a chain of routes in its configuration; a call advances
+to the next route only when a failure is a usage-limit, authentication,
+or billing failure, and the per-route outcome is recorded on the result
+as ``route_attempts``.
 """
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
-from config import SeatConfig, get_config
+from config import RouteConfig, SeatConfig, get_config
 
 def log(msg: str) -> None:
     sys.stderr.write(f"[seat {time.strftime('%H:%M:%S')}] {msg}\n")
@@ -40,18 +49,28 @@ def log(msg: str) -> None:
 
 
 # ---------------------------------------------------------------- environment
-def build_env(seat: SeatConfig, *, extra: dict | None = None) -> dict[str, str]:
+def build_env(seat: SeatConfig, *, extra: dict | None = None,
+              cwd: Path | None = None,
+              route_env: dict | None = None) -> dict[str, str]:
     """Build a seat process environment from an allowlist.
 
     The result contains only: PATH and HOME inherited from the parent
     process, a LANG default, the configured ``seat_env_defaults`` (where a
     deployment puts things like a telemetry opt-out for its seat tools),
-    the variables named by the seat's allowlist, and explicit per-call
-    extras.  Anything else a deployment wants a seat to see — proxy
-    variables included — goes through the allowlist.  If a forbidden
-    (credential-shaped) variable would end up in the result, that is a
-    configuration error and raises instead of leaking the credential to
-    the seat.
+    the variables named by the seat's allowlist, the active route's extra
+    variables, and explicit per-call extras.  Anything else a deployment
+    wants a seat to see — proxy variables included — goes through the
+    allowlist.  If a forbidden (credential-shaped) variable would end up
+    in the result, that is a configuration error and raises instead of
+    leaking the credential to the seat.
+
+    When ``cwd`` is given and git-ceiling pinning is enabled (the
+    default), ``GIT_CEILING_DIRECTORIES`` is set to the seat's working
+    directory: a seat process that invokes git then never discovers a
+    repository above its own working directory.  The pin is applied last
+    so it cannot be widened by the allowlist, and it is harmless when the
+    working directory is not inside any git tree.  Set
+    ``git_ceiling_enabled`` to false in the configuration to disable it.
     """
     cfg = get_config()
     home = Path(os.path.expanduser("~"))
@@ -62,8 +81,12 @@ def build_env(seat: SeatConfig, *, extra: dict | None = None) -> dict[str, str]:
         v = os.environ.get(key)
         if v:
             env[key] = v
+    if route_env:
+        env.update(route_env)
     if extra:
         env.update(extra)
+    if cwd is not None and getattr(cfg, "git_ceiling_enabled", True):
+        env["GIT_CEILING_DIRECTORIES"] = str(Path(cwd).resolve())
     forbidden = set(cfg.forbidden_env) | set(seat.env_denylist)
     leaked = sorted(set(env) & forbidden)
     if leaked:
@@ -75,6 +98,102 @@ def build_argv(seat: SeatConfig) -> list[str]:
     if not seat.command:
         raise ValueError(f"seat {seat.name}: no command configured")
     return [os.path.expanduser(c) for c in seat.command]
+
+
+# ---------------------------------------------------------------- fallback chain
+def routes_for(seat: SeatConfig) -> list[RouteConfig]:
+    """The seat's declared route chain (a single default route if none)."""
+    return list(seat.routes) or [RouteConfig(name="default")]
+
+
+def seat_for_route(seat: SeatConfig, route: RouteConfig) -> SeatConfig:
+    """The seat as seen by one route: route fields override, rest inherits."""
+    if not route.command and not route.name:
+        return seat
+    return dataclasses.replace(
+        seat, command=list(route.command) or list(seat.command), routes=[])
+
+
+def failure_category(result: dict) -> str | None:
+    """Classify a failed call's failure for the fallback chain.
+
+    Returns one of the configured fallback categories (by default
+    ``usage_limit`` / ``authentication`` / ``billing``) when the failure
+    text matches that category's markers, else ``None``.  Only a non-None
+    category advances a call to the next route; every other failure —
+    including progress/hard timeouts — stays on the route where it failed.
+    """
+    if result.get("ok"):
+        return None
+    cfg = get_config()
+    haystack = "\n".join(str(result.get(k) or "")
+                         for k in ("error", "text")).lower()
+    if not haystack.strip():
+        return None
+    for category, markers in (getattr(cfg, "fallback_markers", {}) or {}).items():
+        if any(str(m).lower() in haystack for m in markers):
+            return category
+    return None
+
+
+def _record_attempt(attempts: list[dict], route: RouteConfig,
+                    result: dict) -> str | None:
+    category = failure_category(result)
+    attempts.append({"route": route.name, "model": route.model or None,
+                     "ok": bool(result.get("ok")),
+                     "failure_category": category,
+                     "error": result.get("error")})
+    result["route"] = route.name
+    result["route_attempts"] = attempts
+    result["fallback_used"] = len(attempts) > 1
+    return category
+
+
+# ---------------------------------------------------------------- progress evidence
+def _idle_timeout_for(seat: SeatConfig) -> float:
+    if seat.idle_timeout_seconds is not None:
+        return float(seat.idle_timeout_seconds)
+    return float(getattr(get_config(), "seat_idle_timeout_seconds", 300.0))
+
+
+def _poll_interval() -> float:
+    raw = float(getattr(get_config(), "seat_progress_poll_seconds", 1.0))
+    return min(max(raw, 0.05), 5.0)
+
+
+def _progress_snapshot(cwd: Path, watched: tuple[Path, ...] = (),
+                       extra_counts: tuple[int, ...] = ()) -> tuple:
+    """A comparable snapshot of progress evidence.
+
+    Covers files under the seat's working directory (count, total size,
+    newest mtime) plus the size/mtime of explicitly watched files (stdout
+    captures, stderr logs, transcripts) and caller-supplied counters
+    (e.g. streamed reply chunks).  Any change between two snapshots is
+    progress; the snapshot's exact values are never interpreted.
+    """
+    count = 0
+    total = 0
+    latest = 0
+    try:
+        for root, _dirs, files in os.walk(cwd):
+            for name in files:
+                try:
+                    st = os.stat(Path(root) / name)
+                except OSError:
+                    continue
+                count += 1
+                total += st.st_size
+                latest = max(latest, st.st_mtime_ns)
+    except OSError:
+        pass
+    watched_state = []
+    for p in watched:
+        try:
+            st = Path(p).stat()
+            watched_state.append((st.st_size, st.st_mtime_ns))
+        except OSError:
+            watched_state.append(None)
+    return (count, total, latest, tuple(watched_state), tuple(extra_counts))
 
 
 # ---------------------------------------------------------------- process tree
@@ -140,38 +259,130 @@ class MockSeat:
             text = self.handler(seat_name, cwd, prompt)
             return {"seat": seat_name, "ok": True, "text": text or "",
                     "usage": None, "seconds": time.time() - t0,
-                    "error": None, "session_id": "mock"}
+                    "error": None, "session_id": "mock",
+                    "route": "default", "fallback_used": False,
+                    "route_attempts": [{"route": "default", "model": None,
+                                        "ok": True, "failure_category": None,
+                                        "error": None}]}
         except Exception as e:  # noqa: BLE001
+            err = f"{type(e).__name__}: {e}"
             return {"seat": seat_name, "ok": False, "text": "",
                     "usage": None, "seconds": time.time() - t0,
-                    "error": f"{type(e).__name__}: {e}", "session_id": None}
+                    "error": err, "session_id": None,
+                    "route": "default", "fallback_used": False,
+                    "route_attempts": [{"route": "default", "model": None,
+                                        "ok": False, "failure_category": None,
+                                        "error": err}]}
 
 
 # ---------------------------------------------------------------- command seat
 class CommandSeat:
-    """Drive any CLI: prompt on stdin, reply on stdout."""
+    """Drive any CLI: prompt on stdin, reply on stdout.
 
-    def call(self, seat: SeatConfig, cwd: Path, prompt: str, *,
-             timeout: float = 600.0, stderr_path: Path | None = None) -> dict:
-        argv = build_argv(seat)
-        env = build_env(seat)
-        cwd = Path(cwd)
+    The cutoff is progress-based, not a fixed number of seconds alone:
+    while progress evidence (stdout bytes, stderr growth, files changing
+    under the working directory) keeps arriving, the call may run up to
+    ``timeout`` — the hard cap, kept as the safety bound.  When evidence
+    has been absent for the seat's idle timeout, the call is cut early.
+    Calls walk the seat's fallback route chain (see :func:`routes_for`).
+    """
+
+    def _call_once(self, seat: SeatConfig, route: RouteConfig, cwd: Path,
+                   prompt: str, *, timeout: float,
+                   stderr_path: Path | None) -> dict:
+        route_seat = seat_for_route(seat, route)
+        argv = build_argv(route_seat)
+        env = build_env(route_seat, cwd=cwd, route_env=route.env)
         cwd.mkdir(parents=True, exist_ok=True)
+        idle_timeout = _idle_timeout_for(seat)
+        poll = _poll_interval()
         t0 = time.time()
         result = {"seat": seat.name, "ok": False, "text": "", "usage": None,
                   "seconds": 0.0, "error": None, "session_id": None}
+        err_f = open(stderr_path, "wb") if stderr_path else None
         try:
-            with open(stderr_path, "wb") if stderr_path else subprocess.DEVNULL as err:
-                p = subprocess.run(argv, input=prompt, capture_output=False,
-                                   stdout=subprocess.PIPE, stderr=err,
-                                   text=True, cwd=str(cwd), env=env,
-                                   timeout=timeout, start_new_session=True)
-            result["text"] = p.stdout or ""
-            result["ok"] = p.returncode == 0
+            p = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=err_f if err_f is not None else subprocess.DEVNULL,
+                text=True, cwd=str(cwd), env=env, start_new_session=True)
+            chunks: list[str] = []
+
+            def _read_stdout() -> None:
+                try:
+                    for chunk in iter(lambda: p.stdout.read(4096), ""):
+                        chunks.append(chunk)
+                except (OSError, ValueError):
+                    pass
+
+            def _write_stdin() -> None:
+                try:
+                    p.stdin.write(prompt)
+                    p.stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+            reader = threading.Thread(target=_read_stdout, daemon=True)
+            writer = threading.Thread(target=_write_stdin, daemon=True)
+            reader.start()
+            writer.start()
+            watched = (Path(stderr_path),) if stderr_path else ()
+            last_snap = _progress_snapshot(cwd, watched, (len(chunks),))
+            last_progress = time.time()
+            cut: str | None = None
+            while p.poll() is None:
+                time.sleep(poll)
+                now = time.time()
+                snap = _progress_snapshot(cwd, watched, (len(chunks),))
+                if snap != last_snap:
+                    last_snap = snap
+                    last_progress = now
+                if now - t0 >= timeout:
+                    cut = f"hard timeout after {timeout:.0f}s"
+                    break
+                if idle_timeout > 0 and now - last_progress >= idle_timeout:
+                    cut = (f"idle timeout: no progress evidence for "
+                           f"{idle_timeout:.0f}s")
+                    break
+            if cut is not None:
+                _signal(p.pid, signal.SIGKILL, group=True)
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                result["error"] = f"TimeoutError: {cut}"
+            reader.join(timeout=5)
+            result["text"] = "".join(chunks)
+            if cut is None:
+                result["ok"] = p.returncode == 0
             result["exit_code"] = p.returncode
         except Exception as e:  # noqa: BLE001
             result["error"] = f"{type(e).__name__}: {e}"
+        finally:
+            if err_f is not None:
+                try:
+                    err_f.close()
+                except Exception:  # noqa: BLE001
+                    pass
         result["seconds"] = time.time() - t0
+        return result
+
+    def call(self, seat: SeatConfig, cwd: Path, prompt: str, *,
+             timeout: float = 600.0, stderr_path: Path | None = None) -> dict:
+        cwd = Path(cwd)
+        attempts: list[dict] = []
+        tried: set[str] = set()
+        result: dict = {}
+        for route in routes_for(seat):
+            if route.name in tried:  # a failed route is never retried
+                continue
+            tried.add(route.name)
+            result = self._call_once(seat, route, cwd, prompt,
+                                     timeout=timeout, stderr_path=stderr_path)
+            category = _record_attempt(attempts, route, result)
+            if result.get("ok") or category is None:
+                break
+            log(f"{seat.name}: route {route.name} failed ({category}); "
+                f"advancing to the next route")
         return result
 
 
@@ -261,15 +472,59 @@ class AcpSeatAdapter:
     it.
     """
 
-    async def _run_async(self, seat: SeatConfig, cwd: Path, prompt: str,
-                         transcript: Path, stderr_path: Path,
-                         perm_path: Path, timeout: float,
-                         pid_log: Path | None = None) -> dict:
+    async def _await_prompt(self, conn, session_id: str, prompt: str, *,
+                            seat: SeatConfig, cwd: Path, client,
+                            watched: tuple[Path, ...], started: float,
+                            timeout: float):
+        """Await one ACP prompt with a progress-based cutoff.
+
+        Progress evidence — streamed reply chunks, tool events, transcript
+        / stderr growth, files changing under the working directory —
+        extends the call up to the hard ``timeout``; when evidence has
+        been absent for the seat's idle timeout the prompt is cancelled.
+        """
+        idle_timeout = _idle_timeout_for(seat)
+        poll = _poll_interval()
+        task = asyncio.ensure_future(
+            conn.prompt(session_id, [{"type": "text", "text": prompt}]))
+        last_snap = _progress_snapshot(
+            cwd, watched, (len(client.chunks), len(client.tool_events)))
+        last_progress = time.time()
+        try:
+            while not task.done():
+                await asyncio.wait({task}, timeout=poll)
+                now = time.time()
+                snap = _progress_snapshot(
+                    cwd, watched,
+                    (len(client.chunks), len(client.tool_events)))
+                if snap != last_snap:
+                    last_snap = snap
+                    last_progress = now
+                if now - started >= timeout:
+                    task.cancel()
+                    raise TimeoutError(
+                        f"hard timeout after {timeout:.0f}s")
+                if idle_timeout > 0 and now - last_progress >= idle_timeout:
+                    task.cancel()
+                    raise TimeoutError(
+                        f"idle timeout: no progress evidence for "
+                        f"{idle_timeout:.0f}s")
+            return task.result()
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+
+    async def _run_once_async(self, seat: SeatConfig, route: RouteConfig,
+                              cwd: Path, prompt: str,
+                              transcript: Path, stderr_path: Path,
+                              perm_path: Path, timeout: float,
+                              pid_log: Path | None = None) -> dict:
         from acp import PROTOCOL_VERSION, connect_to_agent
         from acp.schema import (ClientCapabilities, Implementation)
 
-        env = build_env(seat)
-        argv = build_argv(seat)
+        route_seat = seat_for_route(seat, route)
+        env = build_env(route_seat, cwd=cwd, route_env=route.env)
+        argv = build_argv(route_seat)
         stderr_path.parent.mkdir(parents=True, exist_ok=True)
         cwd.mkdir(parents=True, exist_ok=True)
         stderr_f = open(stderr_path, "wb")
@@ -307,10 +562,11 @@ class AcpSeatAdapter:
             sess = await asyncio.wait_for(
                 conn.new_session(cwd=str(cwd), mcp_servers=[]), timeout=120)
             result["session_id"] = getattr(sess, "session_id", None)
-            resp = await asyncio.wait_for(
-                conn.prompt(result["session_id"],
-                            [{"type": "text", "text": prompt}]),
-                timeout=timeout)
+            resp = await self._await_prompt(
+                conn, result["session_id"], prompt, seat=seat, cwd=cwd,
+                client=client,
+                watched=(transcript, stderr_path, perm_path),
+                started=t0, timeout=timeout)
             usage = getattr(resp, "usage", None)
             if usage is not None:
                 try:
@@ -356,6 +612,28 @@ class AcpSeatAdapter:
             except Exception:  # noqa: BLE001
                 pass
             result["exit_code"] = proc.returncode
+        return result
+
+    async def _run_async(self, seat: SeatConfig, cwd: Path, prompt: str,
+                         transcript: Path, stderr_path: Path,
+                         perm_path: Path, timeout: float,
+                         pid_log: Path | None = None) -> dict:
+        """Walk the seat's fallback route chain, one attempt per route."""
+        attempts: list[dict] = []
+        tried: set[str] = set()
+        result: dict = {}
+        for route in routes_for(seat):
+            if route.name in tried:  # a failed route is never retried
+                continue
+            tried.add(route.name)
+            result = await self._run_once_async(
+                seat, route, cwd, prompt, transcript, stderr_path, perm_path,
+                timeout, pid_log)
+            category = _record_attempt(attempts, route, result)
+            if result.get("ok") or category is None:
+                break
+            log(f"{seat.name}: route {route.name} failed ({category}); "
+                f"advancing to the next route")
         return result
 
     def call(self, seat: SeatConfig, cwd: Path, prompt: str, *,

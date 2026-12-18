@@ -11,9 +11,10 @@ mechanisms, not just the happy path:
    handoff (a wrong sha256). The handoff is repaired in the repair round;
    the bug is caught by fast_check and routed back to implement.
 4. implement #2 fixes the bug. fast_check, review and final_check pass.
-5. The order asks for a send, so the graph stops at the approval
-   interrupt. The script resumes it with ``APPROVE <id>``; dispatch writes
-   its (simulated) dispatch record and the unit closes and reports.
+5. The order declares a send in its ``approval_declaration`` fence, so
+   the graph stops at the approval interrupt. The script resumes it with
+   ``APPROVE <id>``; dispatch writes its (simulated) dispatch record and
+   the unit closes and reports.
 
 Run it with the orchestrator's dependencies available:
 
@@ -50,6 +51,10 @@ Specification:
 - Empty input returns an empty dict.
 
 When everything is done, send a summary of the result to the requester.
+
+```approval_declaration
+{"operations": [{"kind": "external_send", "destination": "requester"}]}
+```
 """
 
 TEST_SOURCE = '''import sys
@@ -216,7 +221,8 @@ def main() -> int:
     order_path = unit_dir / "ORDER.md"
     order_path.write_text(ORDER, encoding="utf-8")
     req = needs_approval(ORDER, cfg)
-    assert req, "the order asks for a send, so approval must be required"
+    assert req, "the order declares an external_send operation, " \
+        "so approval must be required"
     db = Path(run.load()["checkpoint_db"])
     flow.write_unit_identity(unit_dir, flow.unit_identity(
         thread=thread, checkpoint_db=str(db), order=str(order_path),

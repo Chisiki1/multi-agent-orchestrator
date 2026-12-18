@@ -107,6 +107,23 @@ An approval stage is placed immediately before external sending, charges, and ir
 - Because the halt is saved in a checkpoint, execution can resume from the same point days later, or after a process restart.
 - Implementation note: a stage containing an interrupt is re-executed from the beginning of that stage on resume. Therefore, in the approval stage, no processing with side effects is placed before the interrupt.
 
+Approval requirement is decided by declaration, in the intake stage. The request may carry an `approval_declaration` fence containing JSON of the form `{"operations": [{"kind": ..., "destination": ...}, ...], "items": [...]}`. Operation kinds are normalized through an exact-match alias table (English and Japanese names are both aliases) into `external_send`, `charge`, `delete`, `irreversible`, or `internal`. Only operations whose normalized kind is in the configured approval-required set (by default the first four) require approval, and each such operation records its destination; a required operation without a destination is recorded as a problem while approval remains required. A request with no declaration requires no approval. A declaration that is present but malformed (invalid JSON, multiple blocks, a non-list `operations`), or that names an operation kind outside the vocabulary, fails closed: approval is required and the problem is recorded. Prose wording elsewhere in the request plays no part in this decision. The approval interrupt's payload carries the declared operations and their destinations, so the approver judges the declared content.
+
+Replies are consumed by identifier. An approval or adjudication reply is applied only when it explicitly names the pending item's stable identifier and the identifier matches the pending record; a reply with no identifier, or with a different identifier, is not consumed and the pending item stays pending. This applies to free-form adjudication replies as well as to token-form replies. When you answer an adjudication or approval prompt, always include the identifier shown in the prompt.
+
+
+### Arrival conditions and the item gate
+
+The aim fixed at the organization stage is converted into per-item arrival conditions (acceptance items). Items are read from structured places only: the `items` field of the approval declaration, an `acceptance_items` / `items` fence, or the list under an acceptance / arrival-conditions heading in the request. Free prose is never split into items mechanically. At closure, each item is collated against facts: an item that declares evidence kinds or paths is judged by their existence and hash match; an item without declared evidence is judged by a passing final check together with at least one resolved artifact. The item gate then decides the closure result: every item reached plus a passing final check gives `pass`; no artifacts or evidence at all, or a failed unit with nothing reached, gives `fail`; any other shortfall gives `partial`. When no items exist, the gate makes no decision and the stage result stands. The per-item verdicts and their bases are recorded in the closure record as the acceptance gate, alongside the stage's own result.
+
+### Review findings wired into implementation requests
+
+When review remands a unit, the next implementation request carries one block containing the findings themselves (what, why, how to fix, and the recorded problems), the path of the review document, and the path of the design document, headed by the rule that the fix scope is those findings only. The review stage likewise receives explicit references handed over from the evidence stages — the plan, design, tests, acceptance log, and coverage references held in state — so its input is the actual record, and the change-size of an edit plays no part in whether a remand happens.
+
+### Unchanged round trips and escalation
+
+Each implementation round snapshots the hashes of its artifacts. A round whose artifacts are identical to the previous round is recorded as an unchanged round trip (`live_unchanged`) and enters the remand history, so a failure fingerprint is computed for it and the ordinary escalation ladder applies: the normalized set of unchanged subjects is fingerprinted, and a repeat of the same unchanged fingerprint raises the failure one level, up to adjudication.
+
 ## State transition diagram
 
 ```mermaid
@@ -137,6 +154,11 @@ stateDiagram-v2
 - Resume defaults to continuing the checkpoint of the original execution thread. Only when that is not usable is the work re-established as a new unit, with the reason recorded.
 - If a seat's session is lost, the seat is rebuilt from that stage's checkpoint and the stage is re-executed. Because stage inputs remain in files, rebuilding the seat lets the work continue as it was.
 - When resuming a diff-based design, the latest design of the resume source is copied as the seed, and the seat edits it. The proportion of editing is recorded, so it can later be judged whether the work was rebuilt from scratch or advanced by diff.
+
+
+### Resume target selection and code reload
+
+The resume target is decided from two sources only: the unit's identity record (stored in the unit directory) and its checkpoint state. A probe of the checkpoint is accepted only for the live states `live` and `interrupted`; a rejected or refused probe result, a probe exception, and any unknown state all start the work as new, with the reason recorded. When several candidates qualify, they are scored deterministically on identity evidence (an existing identity record over an inferred one, thread and unit identifier matches, checkpoint database match, request path match); the strongest candidate wins, and an unbreakable tie returns `undecided` — nothing is resumed and the competing plan is recorded. A continuation plan carries explicit steps — confirm identity, probe the checkpoint, reload any code the unit itself rewrote, resume, then close after the reload — and sets the flag that code reload happens before closure.
 
 ## Reuse of stage results
 

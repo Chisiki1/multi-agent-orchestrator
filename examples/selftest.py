@@ -8,7 +8,7 @@ Covers, with mock seats only (no external service):
   never consent),
 * triage fence parsing,
 * handoff and objection validation (references must resolve and hash),
-* change-plan and coverage gates,
+* change-plan structure validation (no changed-lines gate) and coverage,
 * stage-ledger reuse verification,
 * failure routing escalation,
 * a full ``agent_server.turn`` cycle: new unit -> approval stop -> a
@@ -75,10 +75,24 @@ def main() -> int:
           graph.parse_decision("yes but no, stop") == "denied")
     check("parse_decision ambiguity denies",
           graph.parse_decision("maybe later") == "denied")
-    check("needs_approval on send marker",
-          graph.needs_approval("please send the summary", cfg))
+    check("needs_approval free-text send wording alone",
+          not graph.needs_approval("please send the summary", cfg))
+    check("needs_approval declared external_send",
+          graph.needs_approval(
+              'do the work\n\n```approval_declaration\n'
+              '{"operations": [{"kind": "external_send", '
+              '"destination": "requester"}]}\n```\n', cfg))
+    check("needs_approval declared internal only",
+          not graph.needs_approval(
+              'do the work\n\n```approval_declaration\n'
+              '{"operations": [{"kind": "internal"}]}\n```\n', cfg))
     check("needs_approval plain order",
           not graph.needs_approval("write a module", cfg))
+    check("config approval declaration defaults",
+          cfg.approval_required_operations
+          == ("external_send", "charge", "delete", "irreversible")
+          and cfg.approval_operation_aliases == {}
+          and cfg.approval_declaration_fence == "approval_declaration")
     aid = "APR-unit-1-1"
     check("parse_resume matching id",
           graph.parse_resume(f"APPROVE {aid}", aid, cfg) == "approved")
@@ -132,14 +146,16 @@ def main() -> int:
           bool(graph.validate_objection(obj_bad, work)))
 
     # -- change plan / coverage ---------------------------------------------------
-    check("change plan under threshold",
+    check("change plan absent, small change",
           graph.check_change_plan(None, 10, threshold=100) == [])
-    check("change plan required over threshold",
-          bool(graph.check_change_plan(None, 500, threshold=100)))
+    check("change plan absent, large change (no size gate)",
+          graph.check_change_plan(None, 500, threshold=100) == [])
     plan = {"steps": [{"summary": "a", "paths": ["/x"]},
                       {"summary": "b", "paths": ["/y"]}]}
     check("change plan accepts two steps",
           graph.check_change_plan(plan, 500, threshold=100) == [])
+    check("change plan rejects malformed plan",
+          bool(graph.check_change_plan({"steps": []}, 500, threshold=100)))
     test_file = work / "test_unit.py"
     test_file.write_text(
         "import unittest\n\n\nclass T(unittest.TestCase):\n"
@@ -205,6 +221,32 @@ def main() -> int:
     check("adjudication wrong id refused",
           interrupts.parse_adjudication_reply(
               "ADJUDICATE RUL-other design", payload) is None)
+    check("adjudication free text without id not consumed",
+          interrupts.parse_adjudication_reply(
+              "Ruling: back to design", payload) is None)
+    free = interrupts.parse_adjudication_reply(
+        "Ruling: RUL-abc123 back to design", payload)
+    check("adjudication free text naming the id parses",
+          free is not None and free["decision"] == "design")
+
+    # -- accounting / residual ownership (closure wiring) ----------------------
+    import accounting
+    import self_improvement
+    summary = accounting.summarize_time_accounting([
+        {"stage": "implement", "kind": "start", "t": 0.0},
+        {"stage": "implement", "kind": "end", "t": 5.0},
+        {"stage": "implement", "kind": "rejection", "reason": "impl_bug"},
+        {"stage": "implement", "kind": "start", "t": 5.0},
+        {"stage": "implement", "kind": "end", "t": 8.0},
+    ])
+    check("accounting summarises segments and rework",
+          summary["total_seconds"] == 8.0
+          and summary["rejections"]["total"] == 1
+          and summary["rework"]["seconds"] == 3.0)
+    audit = self_improvement.audit_residual_ownership(
+        [{"owner": "implementer"}, {"reason": "no owner yet"}])
+    check("residual ownership audit flags ownerless items",
+          audit["unowned_count"] == 1 and not audit["ok"])
 
     # -- full turn cycle through the agent server --------------------------------------
     import agent_server

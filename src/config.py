@@ -1,8 +1,9 @@
 """Configuration layer for the reference orchestrator.
 
 Everything environment-specific in a real deployment -- base directories,
-seat commands, vocabularies, approval markers, forbidden environment
-variables, lesson-template signatures -- is read through this module so the
+seat commands, vocabularies, the approval-declaration vocabulary, forbidden
+environment variables, lesson-template signatures -- is read through this
+module so the
 mechanism code never hard-codes a machine, an account, or a product.
 
 A config is a JSON (or YAML, if PyYAML is present) file.  Every field has a
@@ -11,10 +12,31 @@ do exactly that, with mock seats).
 """
 from __future__ import annotations
 
+import contextvars
+import copy
 import json
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+
+
+@dataclass
+class RouteConfig:
+    """One route (access path) a seat call can take.
+
+    A seat may declare an ordered chain of routes — for example a primary
+    route, an alternative route to the same model over a different route,
+    and a reserve route on a different model.  Each route may override
+    the command, environment variables, or model; empty fields inherit
+    the seat's own values, so a route only states what differs
+    (``command``, extra ``env``, or ``model`` label).
+    A seat with no ``routes`` behaves as a single route named ``default``.
+    """
+    name: str
+    command: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    model: str = ""
 
 
 @dataclass
@@ -24,12 +46,20 @@ class SeatConfig:
     ``kind`` is ``"acp"`` (an external agent process speaking the Agent
     Client Protocol), ``"command"`` (any CLI invoked with a prompt), or
     ``"mock"`` (in-process scripted seat, used by the examples/tests).
+
+    ``routes`` is the seat's fallback chain (see :class:`RouteConfig`);
+    empty means a single default route, exactly the historical behaviour.
+    ``idle_timeout_seconds`` optionally overrides the orchestrator-wide
+    progress-based idle cutoff for this seat (``None`` = use the global
+    value, ``<= 0`` disables the idle cutoff for this seat).
     """
     name: str
     kind: str = "mock"
     command: list[str] = field(default_factory=list)
     env_allowlist: list[str] = field(default_factory=list)
     env_denylist: list[str] = field(default_factory=list)
+    routes: list[RouteConfig] = field(default_factory=list)
+    idle_timeout_seconds: float | None = None
 
 
 @dataclass
@@ -51,9 +81,17 @@ class OrchestratorConfig:
     unit_types: tuple[str, ...] = ("research", "feature", "bugfix", "smoke",
                                    "ops", "refactor")
     legacy_unit_type_map: dict[str, str] = field(default_factory=dict)
-    # Markers that make an order an "external send" unit (approval stop).
-    approval_markers: tuple[str, ...] = ("send", "publish", "post to",
-                                         "dispatch", "outbox", "email")
+    # Approval is judged from the order's declared operations only (the
+    # ``approval_declaration`` fence), never from free-text markers.
+    # Operation kinds that require the approval stop when declared:
+    approval_required_operations: tuple[str, ...] = (
+        "external_send", "charge", "delete", "irreversible")
+    # Extra exact-token aliases for declared operation kinds, mapping an
+    # alias to a canonical kind, on top of the vocabulary built into the
+    # graph module.  Empty by default.
+    approval_operation_aliases: dict[str, str] = field(default_factory=dict)
+    # Name of the fenced block in an order that carries the declaration.
+    approval_declaration_fence: str = "approval_declaration"
     approve_words: tuple[str, ...] = ("ok", "okay", "yes", "approve", "go")
     deny_words: tuple[str, ...] = ("no", "deny", "reject", "stop", "cancel")
     # Environment variables never passed to a seat process, on top of the
@@ -92,18 +130,54 @@ class OrchestratorConfig:
     # mechanism code itself injects nothing beyond PATH/HOME/LANG, the
     # seat's allowlist, and explicit per-call extras.
     seat_env_defaults: dict[str, str] = field(default_factory=dict)
+    # -- seat call behaviour ------------------------------------------------
+    # Fallback chain: failure categories that advance a seat call to the
+    # next declared route, matched (case-insensitively) against the failed
+    # call's error / reply text.  Only these three categories advance the
+    # chain; any other failure ends the call on the route where it failed,
+    # and a route that failed is never retried within the same call.
+    fallback_markers: dict[str, tuple[str, ...]] = field(default_factory=lambda: {
+        "usage_limit": ("usage limit", "usage_limit", "quota exceeded",
+                        "insufficient_quota", "rate limit exceeded"),
+        "authentication": ("authentication", "unauthenticated",
+                           "unauthorized", "invalid api key",
+                           "invalid_api_key", "login required"),
+        "billing": ("billing", "payment required", "insufficient credit",
+                    "credit balance", "subscription required"),
+    })
+    # Progress-based cutoff for seat calls: while progress evidence (seat
+    # output, transcript growth, files changing under the seat's working
+    # directory) keeps arriving, a call may run up to its hard timeout;
+    # when evidence has been absent for this many seconds the call is cut.
+    # ``<= 0`` disables the idle cutoff (hard timeout only).
+    seat_idle_timeout_seconds: float = 300.0
+    # How often progress evidence is sampled while a seat call runs.
+    seat_progress_poll_seconds: float = 1.0
+    # Pin git's upward repository search at the seat's working directory
+    # (GIT_CEILING_DIRECTORIES) so a seat process cannot pick up a
+    # repository above its own working directory.  Harmless when the
+    # working directory is not inside any git tree.
+    git_ceiling_enabled: bool = True
+    # -- recovery -----------------------------------------------------------
+    # Grace window for dead-owner recovery: a session entry whose
+    # checkpoint record holds a pending approval / adjudication that was
+    # created within this many seconds is not recovered (the pending
+    # record may have been created moments before the owner died, and
+    # recovering it would discard the pending state).
+    recovery_pending_grace_seconds: float = 300.0
     # Trailing marker that separates a host handoff document from the
     # user's actual message at its end (matched case-insensitively).
-    handoff_marker: str = "latest message:"
+    # If the deployment's host uses handoff documents, set their trailing
+    # marker here; empty by default (disabled: no handoff marker).
+    handoff_marker: str = ""
     # -- graph wiring -------------------------------------------------------
     # Per-stage seat-call timeout in seconds.
     stage_timeouts: dict[str, int] = field(default_factory=lambda: {
         "organize": 600, "design": 1200, "implement": 1800, "review": 900,
         "acceptance_check": 900,
     })
-    # Changed-lines threshold above which a change plan (>= 2 steps) is
-    # required and oversized single-shot changes are sent back to split.
-    diff_split_threshold: int = 400
+    # There is no changed-lines threshold: change size is recorded as
+    # material, never used as a gate (see graph.check_change_plan).
     # How many repair rounds a stage gets to fix an invalid handoff.
     handoff_max_attempts: int = 2
     # Local check command for fast_check / final_check, run in the
@@ -162,11 +236,15 @@ class OrchestratorConfig:
         if "base_dir" in raw:
             cfg.base_dir = Path(raw["base_dir"]).expanduser()
         for name, spec in (raw.get("seats") or {}).items():
-            cfg.seats[name] = SeatConfig(name=name, **spec)
+            spec = dict(spec or {})
+            routes = [RouteConfig(**r) if isinstance(r, dict) else r
+                      for r in (spec.pop("routes", None) or [])]
+            cfg.seats[name] = SeatConfig(name=name, routes=routes, **spec)
         for key in ("stage_seat", "legacy_unit_type_map"):
             if key in raw:
                 setattr(cfg, key, raw[key])
-        for key in ("unit_types", "approval_markers", "approve_words",
+        for key in ("unit_types", "approval_required_operations",
+                    "approve_words",
                     "deny_words", "forbidden_env", "producers",
                     "seat_priority", "creation_hints", "web_tool_names",
                     "host_banner_prefixes", "resume_boilerplate_prefixes",
@@ -174,15 +252,26 @@ class OrchestratorConfig:
             if key in raw:
                 setattr(cfg, key, tuple(raw[key]))
         for key in ("producer_seat", "stage_timeouts", "prompt_templates",
-                    "ruling_phrases", "seat_env_defaults"):
+                    "ruling_phrases", "seat_env_defaults",
+                    "approval_operation_aliases"):
             if key in raw:
                 setattr(cfg, key, raw[key])
-        for key in ("ruling_marker", "test_defect_marker", "handoff_marker"):
+        for key in ("ruling_marker", "test_defect_marker", "handoff_marker",
+                    "approval_declaration_fence"):
             if key in raw:
                 setattr(cfg, key, raw[key])
-        for key in ("diff_split_threshold", "handoff_max_attempts"):
+        for key in ("handoff_max_attempts",):
             if key in raw:
                 setattr(cfg, key, int(raw[key]))
+        for key in ("seat_idle_timeout_seconds", "seat_progress_poll_seconds",
+                    "recovery_pending_grace_seconds"):
+            if key in raw:
+                setattr(cfg, key, float(raw[key]))
+        if "git_ceiling_enabled" in raw:
+            cfg.git_ceiling_enabled = bool(raw["git_ceiling_enabled"])
+        if "fallback_markers" in raw:
+            cfg.fallback_markers = {
+                str(k): tuple(v) for k, v in raw["fallback_markers"].items()}
         if "shared_dir_name" in raw:
             cfg.shared_dir_name = raw["shared_dir_name"]
         for key in ("template_signatures", "unit_type_keywords"):
@@ -197,11 +286,23 @@ class OrchestratorConfig:
         return self.seats.get(name) or SeatConfig(name=name, kind="mock")
 
 
-# Process-wide default, replaced by runner/agent entry points.
+# Process-wide default, replaced by runner/agent entry points.  This is a
+# *base* value only: a unit never works on this object directly.  The
+# runner takes a deep copy per unit and installs it through
+# :func:`use_config`, so parallel units each see (and may mutate) their
+# own configuration without leaking changes into other units.
 _CONFIG: OrchestratorConfig | None = None
+
+# Per-context override (contextvars: each thread / async context that
+# installs one sees its own copy, so parallel units do not interfere).
+_CONFIG_OVERRIDE: contextvars.ContextVar[OrchestratorConfig | None] = \
+    contextvars.ContextVar("orchestrator_config_override", default=None)
 
 
 def get_config() -> OrchestratorConfig:
+    override = _CONFIG_OVERRIDE.get()
+    if override is not None:
+        return override
     global _CONFIG
     if _CONFIG is None:
         _CONFIG = OrchestratorConfig.load()
@@ -212,3 +313,24 @@ def set_config(cfg: OrchestratorConfig) -> OrchestratorConfig:
     global _CONFIG
     _CONFIG = cfg
     return cfg
+
+
+def snapshot_config() -> OrchestratorConfig:
+    """A deep copy of the effective config, safe for one unit to own."""
+    return copy.deepcopy(get_config())
+
+
+@contextmanager
+def use_config(cfg: OrchestratorConfig):
+    """Install ``cfg`` as the effective config for the current context.
+
+    Used by the runner to give each unit its own deep-copied config:
+    lookups through :func:`get_config` inside the block (including in
+    child tasks/threads that inherit this context) resolve to ``cfg``,
+    and the previous value is restored on exit.
+    """
+    token = _CONFIG_OVERRIDE.set(cfg)
+    try:
+        yield cfg
+    finally:
+        _CONFIG_OVERRIDE.reset(token)

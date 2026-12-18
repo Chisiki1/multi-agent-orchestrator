@@ -498,14 +498,74 @@ def owner_stage(category: str, *, reason_class: str | None = None,
     raise ValueError(f"unknown failure category: {category}")
 
 
+#: Reason classes that mean "the deliverable did not change".  For these,
+#: the fingerprint is taken over the unchanged subjects alone (see
+#: :func:`unchanged_fingerprint`), so extra subjects accumulated in a
+#: rejection batch cannot change the fingerprint and defeat escalation.
+UNCHANGED_REASON_CLASSES = ("live_unchanged", "unchanged", "no_change")
+
+
+def _normalize_unchanged_subject(subject) -> str:
+    """Reduce one unchanged subject to the stable thing that did not change.
+
+    Accepts a bare path, a ``"unchanged live file: <path>"`` style problem
+    string, or a mapping with a ``path`` / ``subject`` field.  Volatile
+    decoration (round numbers, problem wording) is dropped.
+    """
+    if isinstance(subject, dict):
+        subject = subject.get("path") or subject.get("subject") or ""
+    text = str(subject or "").strip()
+    if ":" in text and "unchanged" in text.split(":", 1)[0].lower():
+        text = text.split(":", 1)[1].strip()
+    return text
+
+
+def unchanged_fingerprint(subjects) -> str:
+    """Fingerprint of a no-change failure, over its unchanged subjects only.
+
+    The same set of unchanged paths always yields the same fingerprint,
+    regardless of what other subjects the surrounding rejection batch
+    carried, so a repeated no-change round trip is recognised as the
+    *same* failure by :func:`route_failure` and climbs the ladder.
+    """
+    normalized = sorted({_normalize_unchanged_subject(s)
+                         for s in (subjects or [])} - {""})
+    return failure_fingerprint("unchanged", normalized)
+
+
 def route_failure(category: str, subjects, history: list[dict],
                   **owner_kwargs) -> dict:
     """Route a failure to its owner; the same fingerprint already sent to
-    that owner escalates one rung instead of looping."""
+    that owner escalates one rung instead of looping.
+
+    A no-change failure (``reason_class`` in
+    :data:`UNCHANGED_REASON_CLASSES`, or explicit ``unchanged_subjects``)
+    is fingerprinted over the unchanged subjects alone, so the review /
+    send-back path escalates on a repeated unchanged result exactly like
+    any other repeated fingerprint.  The graph side only has to record
+    the unchanged result in the failure history (fingerprint + sent_to);
+    this function does the rest.
+    """
+    unchanged_subjects = owner_kwargs.pop("unchanged_subjects", None)
+    is_unchanged = unchanged_subjects is not None or (
+        owner_kwargs.get("reason_class") in UNCHANGED_REASON_CLASSES
+        or category in UNCHANGED_REASON_CLASSES)
     candidate = owner_stage(category, **owner_kwargs)
-    fp = failure_fingerprint(category, subjects)
+    if is_unchanged:
+        fp = unchanged_fingerprint(
+            unchanged_subjects if unchanged_subjects is not None else subjects)
+    else:
+        fp = failure_fingerprint(category, subjects)
     sent = {(h.get("fingerprint"), h.get("sent_to")) for h in (history or [])
             if isinstance(h, dict)}
+    if is_unchanged:
+        # History rows written before unchanged fingerprinting (or by a
+        # caller that stored the raw subjects) still count as the same
+        # failure when their recorded subjects normalise to this one.
+        for h in history or []:
+            if isinstance(h, dict) and h.get("subjects"):
+                sent.add((unchanged_fingerprint(h["subjects"]),
+                          h.get("sent_to")))
     escalated = False
     while (fp, candidate) in sent:
         nxt = ESCALATION_LADDER.get(candidate, "adjudicate")
@@ -513,7 +573,8 @@ def route_failure(category: str, subjects, history: list[dict],
             break
         candidate = nxt
         escalated = True
-    return {"next": candidate, "fingerprint": fp, "escalated": escalated}
+    return {"next": candidate, "fingerprint": fp, "escalated": escalated,
+            "unchanged": bool(is_unchanged)}
 
 
 # ---------------------------------------------------------------- deliverables
@@ -972,12 +1033,66 @@ def read_unit_identity(unit_dir) -> dict | None:
     return info
 
 
+#: Checkpoint probe states that mean the checkpoint can be continued.
+#: Both spellings occur in the wild: a generic probe says "live", the
+#: checkpoint reader in the interrupt layer says "interrupted".
+PROBE_LIVE_STATES = ("live", "interrupted")
+#: Probe states that refuse the target as a resume source.
+PROBE_REJECTED_STATES = ("rejected", "refused", "denied")
+#: Ordered steps every resume plan carries.  The reread step is explicit:
+#: before the resumed unit may close, it re-reads the code it itself
+#: rewrote (its view of that code may predate the interruption).
+RESUME_STEPS = ("confirm_identity", "probe_checkpoint",
+                "reread_own_code_changes", "resume", "close_after_reread")
+
+
+def identity_match_score(target: dict, identity: dict | None, *,
+                         source: str, default_db: str | None = None) -> int:
+    """How strongly a candidate's identity record matches its target.
+
+    Deterministic and drawn only from the two resume sources — the unit
+    identity record and the checkpoint state: a real identity record
+    outranks an inferred one, an identity whose thread is the target's
+    unit id matches, and an identity pointing at the expected checkpoint
+    database matches.  Used to break competition between candidates.
+    """
+    if not isinstance(identity, dict):
+        return 0
+    score = 0
+    if source == "unit_json":
+        score += 4
+    unit_id = target.get("unit_id")
+    if isinstance(unit_id, str) and unit_id and identity.get("thread") == unit_id:
+        score += 2
+    if default_db and identity.get("checkpoint_db") == default_db:
+        score += 2
+    order = identity.get("order")
+    order_path = target.get("order_path")
+    if isinstance(order, str) and order and isinstance(order_path, str) \
+            and order_path and order == order_path:
+        score += 1
+    return score
+
+
 def plan_resume(target: dict, probe, *, default_db: str | None = None) -> dict:
     """Decide whether a resume target continues an old unit or starts new.
 
-    ``probe(db_path, thread)`` returns one of "live" / "missing" / "error" /
-    "terminal".  A changed order, a missing/terminal checkpoint, or a
-    missing unit identity all mean: start a new unit, with the reason kept.
+    The resume target is decided from exactly two sources, both named in
+    the returned plan under ``sources``: the unit identity record
+    (``unit.json`` in the unit directory) and the checkpoint state, via
+    ``probe(db_path, thread)``.  Nothing else (session display state,
+    caller optimism) selects a target.
+
+    ``probe`` returns one of "live" / "interrupted" (continuable),
+    "missing" / "error" / "terminal", or a rejection ("rejected" /
+    "refused" / "denied").  A rejected probe, an unreadable or unknown
+    probe state, a changed order, or a missing unit identity all mean:
+    do not resume this target — start a new unit, with the reason kept.
+    A probe that raises is a rejection, not a continuation.
+
+    A continuation plan carries ``steps`` (:data:`RESUME_STEPS`), which
+    include the explicit reread step: the resumed unit re-reads the code
+    it itself rewrote before it may close.
     """
     unit_dir = Path(target.get("unit_dir", ""))
     info = read_unit_identity(unit_dir)
@@ -988,7 +1103,8 @@ def plan_resume(target: dict, probe, *, default_db: str | None = None) -> dict:
             info = {"thread": unit_id, "checkpoint_db": default_db}
             source = "inferred"
         else:
-            return {"action": "new_unit", "reason": "no_unit_json"}
+            return {"action": "new_unit", "reason": "no_unit_json",
+                    "sources": {"identity": None, "checkpoint_state": None}}
 
     order_path = Path(target.get("order_path", ""))
     try:
@@ -996,19 +1112,76 @@ def plan_resume(target: dict, probe, *, default_db: str | None = None) -> dict:
     except OSError:
         current_sha = ""
     if current_sha != target.get("order_sha256"):
-        return {"action": "new_unit", "reason": "order_changed"}
+        return {"action": "new_unit", "reason": "order_changed",
+                "sources": {"identity": source, "checkpoint_state": None}}
 
-    state = probe(info["checkpoint_db"], info["thread"])
+    try:
+        state = probe(info["checkpoint_db"], info["thread"])
+    except Exception:  # noqa: BLE001 - a failed probe rejects the target
+        state = "rejected"
+    sources = {"identity": source, "checkpoint_state": state}
     reason_by_state = {"missing": "checkpoint_missing",
                        "error": "checkpoint_unreadable", "terminal": "terminal"}
+    if state in PROBE_REJECTED_STATES:
+        return {"action": "new_unit", "reason": "probe_rejected",
+                "sources": sources}
     if state == "missing" and source == "inferred":
-        return {"action": "new_unit", "reason": "no_unit_json"}
+        return {"action": "new_unit", "reason": "no_unit_json",
+                "sources": sources}
     if state in reason_by_state:
-        return {"action": "new_unit", "reason": reason_by_state[state]}
+        return {"action": "new_unit", "reason": reason_by_state[state],
+                "sources": sources}
+    if state not in PROBE_LIVE_STATES:
+        return {"action": "new_unit", "reason": "checkpoint_unknown_state",
+                "sources": sources}
     live_reason = "checkpoint_live" if source == "unit_json" else "checkpoint_live_inferred"
     return {"action": "continue", "thread": info["thread"],
             "checkpoint_db": info["checkpoint_db"], "unit_dir": str(unit_dir),
-            "reason": live_reason, "source": source}
+            "reason": live_reason, "source": source, "sources": sources,
+            "identity_score": identity_match_score(
+                target, info, source=source, default_db=default_db),
+            "steps": list(RESUME_STEPS),
+            "reload_code_before_close": True}
+
+
+def select_resume_target(candidates: list[dict], probe, *,
+                         default_db: str | None = None) -> dict:
+    """Choose one resume target among competing candidates.
+
+    Each candidate is judged by :func:`plan_resume` (identity record +
+    checkpoint probe; a rejected probe removes the candidate).  When
+    several candidates remain continuable, the one with the strongest
+    identity match (:func:`identity_match_score`) wins.  When the match
+    cannot decide — a tie at the top — nothing is resumed: the result is
+    ``{"action": "undecided", ...}`` with every competing plan kept in
+    ``candidates`` so the decision stays on record.
+    """
+    plans: list[dict] = []
+    rejected: list[dict] = []
+    for target in candidates or []:
+        if not isinstance(target, dict):
+            continue
+        plan = plan_resume(target, probe, default_db=default_db)
+        plan = {**plan, "unit_dir": plan.get("unit_dir")
+                or str(target.get("unit_dir", ""))}
+        if plan.get("action") == "continue":
+            plans.append(plan)
+        else:
+            rejected.append(plan)
+    if not plans:
+        reason = rejected[0]["reason"] if len(rejected) == 1 else "no_live_candidate"
+        return {"action": "new_unit", "reason": reason,
+                "candidates": rejected}
+    if len(plans) == 1:
+        return {**plans[0], "selection": {"candidates": 1, "tied": False}}
+    best = max(p.get("identity_score", 0) for p in plans)
+    winners = [p for p in plans if p.get("identity_score", 0) == best]
+    if len(winners) != 1:
+        return {"action": "undecided", "reason": "ambiguous_resume_candidates",
+                "candidates": plans, "identity_score": best}
+    return {**winners[0],
+            "selection": {"candidates": len(plans), "tied": False,
+                          "identity_score": best}}
 
 
 RESUME_HEADER_KEYS = ("resumed_unit", "source_order_path", "source_order_sha256")

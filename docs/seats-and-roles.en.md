@@ -73,3 +73,25 @@ Artifacts are fixed by declaration.
 - The ordering side enumerates "what is to be delivered" in the form of a declaration.
 - The design stage takes over the declaration and fixes it together with the specification-to-test mapping table.
 - Only declared artifacts are used for pass/fail judgment. Only declared files count as artifacts; if a declared item is missing or unchanged, the case is treated as a remand (following the remand rules in [Graph design](graph-design.en.md)).
+
+## Fallback chains
+
+A seat may declare an ordered chain of routes (`routes` in the seat configuration; each route has a name and may override the command, environment, and model, inheriting the seat's values where blank). With no routes declared, a seat runs on its single default route exactly as before.
+
+Both the command seat and the ACP seat walk the chain under one rule set:
+
+- A call advances to the next route only when the failure category is usage limit, authentication, or billing. The category is decided by matching the failure text against configurable markers grouped into those three categories. Any other failure — an ordinary error, a no-progress cutoff, a hard cap — ends the call on that route.
+- A route that has failed is never retried within the same call.
+- Every attempt is recorded on the result: `route_attempts` (route name, model, success, failure category, error), the final `route`, and whether a fallback was used (`fallback_used`).
+
+The standard three-stage shape is: the primary route, an alternative route (the same model reached over a different route, for example a different access path), then a reserve route (a different model). Only the first stage's failure category decides whether the chain advances; the chain expresses an availability policy, and quality judgments stay with the review stage.
+
+## Per-seat performance records
+
+At closure, stage events are aggregated per seat (keyed by seat, or by stage where an event carries no seat): assignments completed, time spent, remands received, unchanged round trips, fallbacks, and resumes. A seat whose unchanged round trips exceed the configured threshold is treated as a seat whose capability is not being brought to bear, and one capture record per such seat is raised into the self-improvement loop (see [Self-improvement](self-improvement.en.md) and [Operations](operations.en.md)).
+
+## Configuration isolation and git ceiling
+
+Configuration is isolated per unit: the process-wide defaults are base values, each run holds its own deep copy, and each unit receives a further deep copy, so a change made inside one unit is visible neither to other units nor to the base configuration. Context-scoped overrides are provided for threaded and asynchronous execution contexts.
+
+Seat processes are started with a git ceiling set to the seat's workspace (`GIT_CEILING_DIRECTORIES`), applied after any allowlist so it can only narrow discovery, never widen it. Repository discovery therefore stops at the workspace boundary even when the workspace sits inside a larger tree — and the recommended layout keeps workspaces outside the orchestrator's own tree entirely (see [Operations](operations.en.md)). The ceiling can be disabled in configuration for environments that manage discovery themselves.

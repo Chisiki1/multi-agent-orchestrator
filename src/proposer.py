@@ -114,6 +114,34 @@ def extract_findings(closure: dict) -> list[dict]:
                 "reason_class": None, "round": None, "text": text,
             })
 
+    # Accounting captures (efficiency / seat performance) and a repair
+    # ticket, when the closure carries them, enter the same capture flow
+    # as findings: the capture log and the drafting evidence base.  The
+    # graph's close node enriches captures with sources / unit_types;
+    # they are preserved on the finding so a draft can cite them as
+    # lesson candidates in the usual rule form.
+    accounting_block = closure.get("accounting")
+    if isinstance(accounting_block, dict):
+        for idx, cap in enumerate(accounting_block.get("captures") or [], 1):
+            if not isinstance(cap, dict):
+                continue
+            text = "\n".join(str(cap.get(k) or "") for k in
+                             ("condition", "action", "reason")).strip()
+            findings.append({
+                "fid": f"acct-{idx}", "kind": cap.get("kind") or "efficiency",
+                "stage": None, "reason_class": None, "round": None,
+                "text": text, "capture": cap,
+            })
+    ticket = closure.get("repair_ticket")
+    if isinstance(ticket, dict) and ticket.get("status") == "ticketed":
+        text = "\n".join(str(ticket.get(k) or "") for k in
+                         ("condition", "action", "reason")).strip()
+        findings.append({
+            "fid": "repair-1", "kind": "repair_work", "stage": None,
+            "reason_class": ticket.get("error_class"), "round": None,
+            "text": text, "repair_ticket": ticket,
+        })
+
     result = closure.get("result")
     if result in ("fail", "denied"):
         last = None

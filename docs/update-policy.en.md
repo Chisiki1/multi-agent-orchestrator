@@ -35,3 +35,9 @@ Audit results are recorded with the adopt / pass decision and its reasons. When 
 ## On the versions of seat-side products
 
 The versions of the agent products driven as seats themselves are handled under the same discipline. Automatic updates are stopped, and updates are raised manually after passing a diff audit (including the viewpoints of telemetry, external sending, and reading of authentication files). The possibility of impact on the receiving protocol is absorbed by this diff audit.
+
+## Pinned foundation and the premise conclusion
+
+The currently applied foundation is pinned in `requirements.txt`: the graph execution framework at 1.3.1, its SQLite checkpoint package at 3.1.3, and PyYAML at 6.0.4, on Python 3.12+.
+
+The premise review — whether to keep building on this foundation or replace it — concluded: keep the current foundation, complement it where it falls short, and raise versions only through the diff audit above. The complements are implemented and held in this repository rather than waited for upstream: approval decided by declaration, the per-item closure gate, liveness by measured progress, per-unit configuration isolation, and time accounting. A future version raise is therefore an ordinary update under this policy (candidate prepared separately, diff audited, verified end to end, then switched), not a migration.

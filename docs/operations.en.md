@@ -39,3 +39,17 @@ The following events are recorded into the capture layer as material for measuri
 
 - The state of a running unit is read from records on the work side (checkpoints, stage results, closure records). State reports are made by reading the records on the work side.
 - A unit's completion is reported only after confirming it with the existence of artifacts and collation evidence. A "processing" display is kept as a rough progress guide; stage completion is confirmed by the existence of artifacts and collation evidence.
+
+## Time accounting and efficiency measurement
+
+Closure records carry a time-accounting block computed mechanically from stage events: per-stage durations (from start/end pairs, preferring an explicit duration where one is recorded), total duration, remand counts in total, by reason, and by stage, fallback and resume counts, unchanged round trips, and rework — the time of segments that began after a remand to that stage — with its ratio of total time.
+
+The same block carries an efficiency self-detection: rework ratio, unchanged round trips, and concentration of time in a single stage are each checked against configurable thresholds, and the verdict (`ok` or `capture`) with its findings (check name, measured value, threshold) is recorded. A `capture` verdict is raised into the self-improvement loop as a capture record, so an inefficient unit generates its own improvement material at closure. Per-seat performance is aggregated in the same pass (see [Seats and role division](seats-and-roles.en.md)).
+
+## Resume signals from a resident executor
+
+Where a resident executor is wired in, resume signals are executed mechanically: the executor checks the recorded conditions for a pending resume (identity record and checkpoint state, as in [Graph design](graph-design.en.md)) and issues the resume signal when they hold. Each signal is issued at most once for a given pending state, so a repeated sweep does not resume the same unit twice. Signals are taken from the records themselves; a display field is never used as the signal for a pending item, and a pending approval created moments ago is protected from recovery sweeps by a grace period (300 seconds by default), so a resume never sweeps away a unit that is simply waiting for its approver.
+
+## Workspaces outside the main tree
+
+Unit workspaces should be placed outside the orchestrator's own git tree. A workspace inside a larger tree inherits that tree's repository discovery, configuration, and ignore rules, which couples the unit's work to the host project in ways that are hard to see from the unit's own records. As a mechanical backstop, seat processes receive a git ceiling set to their workspace (see [Seats and role division](seats-and-roles.en.md)), so discovery stops at the workspace boundary even for a workspace placed inside a tree; placing the workspace outside the tree remains the recommended layout because it removes the coupling rather than only bounding it.

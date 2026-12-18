@@ -36,6 +36,14 @@ import proposer as proposer_module
 OPS = {"add", "revise", "promote", "promote_skill", "retire", "supersede",
        "counter", "audit"}
 
+# The six-verb judgment (use / improve / promote / consolidate / replace /
+# retire) is not limited to lesson entries: its targets are durable assets
+# in general -- mechanisms, records, procedures, and lessons.  A judgment
+# target kind outside this set is a drafting error, never a silent pass.
+JUDGMENT_TARGET_KINDS = {"mechanism", "record", "procedure", "lesson"}
+JUDGMENT_VERBS = {"use", "improve", "promote", "consolidate", "replace",
+                  "retire"}
+
 # Episode markers: text that ties a lesson to one specific incident (a
 # date, an id, a path, a case number, "this time / last time" deixis).
 # Lessons must be stated as reusable rules, so any marker in a proposed
@@ -87,6 +95,11 @@ def fold(evs: list[dict]) -> dict:
                       "sources": d.get("sources") or [],
                       "unit_types": d.get("unit_types") or [],
                       "helpful": 0, "harmful": 0, "superseded_by": None}
+            # Judgment targets are durable assets in general, not only
+            # lessons; the kind is carried only when the event declares
+            # one, so lesson entries keep their established shape.
+            if d.get("target_kind"):
+                reg[i]["target_kind"] = d["target_kind"]
         elif i not in reg:
             continue
         elif op == "revise":
@@ -158,6 +171,12 @@ def capture(root: Path, uid: str, closure_path: Path) -> None:
                           if isinstance(p.get("tokens"), (int, float)))},
         "closure_sha256": sha(closure_path),
     }
+    # A closure that carries a time-accounting summary (see
+    # :mod:`accounting`) has it captured verbatim, so the efficiency
+    # judgment at periodic evaluation reads the measured record, not a
+    # reconstruction.
+    if isinstance(c.get("accounting"), dict):
+        rec["accounting"] = c["accounting"]
     sec = (f"\n{LOG_CLOSURE_HEADER}{uid}\n```json\n"
            f"{json.dumps(rec, ensure_ascii=False)}\n```\n")
     with open(root / "improvement-journal.md", "a", encoding="utf-8") as f:
@@ -212,7 +231,12 @@ def validate(prop: dict, unit_type: str, reg: dict, meta: dict, root: Path,
       a contradiction, or demonstrated non-selection -- never elapsed time;
     - supersede targets must be active entries;
     - skill promotions need a passing promotion evaluation stored under
-      the root's promotion-evals directory.
+      the root's promotion-evals directory;
+    - deferrals, when present, carry a reason, an owner, and a processing
+      condition (see :func:`validate_deferral`);
+    - six-verb judgments, when present, use a known verb and a target
+      kind from the full asset range (mechanisms, records, procedures,
+      lessons), with a target and grounds.
     """
     root = Path(root)
     reasons: list[str] = []
@@ -251,6 +275,32 @@ def validate(prop: dict, unit_type: str, reg: dict, meta: dict, root: Path,
             reasons.append("new entry must cite this unit as a source")
         if not isinstance(n.get("unit_types"), list) or not n.get("unit_types"):
             reasons.append("new entry needs unit_types")
+        tk = n.get("target_kind")
+        if tk is not None and tk not in JUDGMENT_TARGET_KINDS:
+            reasons.append(f"new entry target_kind not allowed: {tk}")
+
+    # Deferrals and residual items, when a proposal carries them, follow
+    # the deferral discipline: reason, owner, and the condition under
+    # which the item will be processed are all mandatory.
+    for d in prop.get("deferrals") or []:
+        reasons.extend(validate_deferral(d))
+
+    # Six-verb judgments, when a proposal carries them, may target any
+    # durable asset kind (mechanisms, records, procedures, lessons);
+    # an unknown verb or target kind is rejected.
+    for j in prop.get("judgments") or []:
+        if not isinstance(j, dict):
+            reasons.append("judgment must be an object")
+            continue
+        if j.get("verb") not in JUDGMENT_VERBS:
+            reasons.append(f"judgment verb not allowed: {j.get('verb')}")
+        if j.get("target_kind") not in JUDGMENT_TARGET_KINDS:
+            reasons.append(
+                f"judgment target_kind not allowed: {j.get('target_kind')}")
+        if not str(j.get("target") or "").strip():
+            reasons.append("judgment target is mandatory")
+        if not str(j.get("grounds") or "").strip():
+            reasons.append("judgment grounds are mandatory")
 
     for p in prop.get("promotions") or []:
         target = p.get("target")
@@ -390,6 +440,8 @@ def apply(prop: dict, uid: str, root: Path) -> None:
     for k, n in enumerate(prop.get("new") or [], 1):
         data = {kk: n.get(kk) for kk in
                 ("condition", "action", "reason", "sources", "unit_types")}
+        if n.get("target_kind"):
+            data["target_kind"] = n["target_kind"]
         if isinstance(drafted_by, dict):
             data["drafted_by"] = drafted_by
         emit(root, "add", f"L-{uid}-{k}", uid, data)
@@ -409,6 +461,117 @@ def apply(prop: dict, uid: str, root: Path) -> None:
     for s in prop.get("skill_promotions") or []:
         emit(root, "promote_skill", s["target"], uid,
              {"promotion_eval": s.get("promotion_eval")})
+
+
+# ---------------------------------------------------------------------------
+# responsibility ledger: deferral discipline and residual ownership
+# ---------------------------------------------------------------------------
+
+#: The three fields every deferral / residual registration must carry.
+#: A registration missing any of them is not accepted: an item without a
+#: reason is unexplained, without an owner is nobody's work, and without
+#: a processing condition it has no defined way back into the flow.
+DEFERRAL_REQUIRED_FIELDS = ("reason", "owner", "condition")
+
+
+def validate_deferral(item) -> list[str]:
+    """Rejection reasons for one deferral / residual registration.
+
+    Returns [] when the registration carries a non-empty reason, owner,
+    and processing condition.
+    """
+    if not isinstance(item, dict):
+        return ["deferral must be an object"]
+    return [f"deferral is missing {k}" for k in DEFERRAL_REQUIRED_FIELDS
+            if not str(item.get(k) or "").strip()]
+
+
+def validate_deferrals(items) -> list[str]:
+    """Rejection reasons for a list of deferral registrations."""
+    reasons: list[str] = []
+    for item in items or []:
+        reasons.extend(validate_deferral(item))
+    return reasons
+
+
+def audit_residual_ownership(items) -> dict:
+    """Closure collation over residual / deferred items.
+
+    Counts the items that have no owner; a closure is clean only when
+    that count is zero.  Returns ``{"total", "unowned_count", "unowned",
+    "ok"}`` where ``unowned`` lists the offending items as given.
+    """
+    items = [i for i in items or [] if isinstance(i, dict)]
+    unowned = [i for i in items if not str(i.get("owner") or "").strip()]
+    return {"total": len(items), "unowned_count": len(unowned),
+            "unowned": unowned, "ok": not unowned}
+
+
+# ---------------------------------------------------------------------------
+# premise errors: accumulation and repair-work ticketing
+# ---------------------------------------------------------------------------
+
+#: Default number of accumulated premise errors of one class that turns
+#: the accumulation into a repair-work ticket.  Callers may pass another
+#: threshold; the value is a tuning choice, not a structural constant.
+DEFAULT_REPAIR_THRESHOLD = 3
+
+
+def _premise_error_class(record) -> str | None:
+    """The premise-error class of a record, or None.
+
+    A record counts as a premise error (a failure of the substrate side,
+    as opposed to a defect in a unit's own work) when it is marked with
+    ``kind == "premise_error"`` or a truthy ``premise_error`` field; its
+    class is its ``error_class`` (defaulting to ``"unspecified"``).
+    """
+    if not isinstance(record, dict):
+        return None
+    if record.get("kind") == "premise_error" or record.get("premise_error"):
+        return str(record.get("error_class") or "unspecified")
+    return None
+
+
+def count_premise_errors(records) -> dict:
+    """Accumulated premise errors, grouped by error class."""
+    counts: dict[str, int] = {}
+    for record in records or []:
+        cls = _premise_error_class(record)
+        if cls is not None:
+            counts[cls] = counts.get(cls, 0) + 1
+    return counts
+
+
+def build_repair_ticket(records, threshold: int = DEFAULT_REPAIR_THRESHOLD,
+                        unit: str = "") -> dict | None:
+    """Build a repair-work ticket when one premise-error class has
+    accumulated past ``threshold``, else return None.
+
+    Ticketing is record generation only: the returned dict is the ticket
+    (``status`` is ``"ticketed"``, never ``"dispatched"``).  Filing or
+    dispatching the repair work is the caller's responsibility; this
+    function writes nothing and starts nothing.
+    """
+    counts = count_premise_errors(records)
+    over = {cls: n for cls, n in sorted(counts.items()) if n > threshold}
+    if not over:
+        return None
+    cls, n = max(over.items(), key=lambda kv: kv[1])
+    return {
+        "kind": "repair_work",
+        "status": "ticketed",
+        "error_class": cls,
+        "count": n,
+        "threshold": threshold,
+        "unit_id": unit or None,
+        "condition": "premise errors of one class accumulate past the "
+                     "configured threshold",
+        "action": "open a repair work item for the substrate failure "
+                  "class and fix the premise, not the symptom",
+        "reason": "a recurring premise error is a substrate defect; "
+                  "repair is ticketed instead of being absorbed by "
+                  "individual units",
+    }
 
 
 def _record_usage(root: Path, unit: dict, closure_path: Path, closure: dict,

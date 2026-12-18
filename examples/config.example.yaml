@@ -42,9 +42,19 @@ producer_seat:
 # 外部参照の委譲で席を試す順序
 seat_priority: [implementer, designer, organizer]
 
-# 承認の停止対象を判定する語彙（発注文に含まれると承認待ちになる）
-# 既定は英語の送信系マーカーのみ。運用言語に合わせて必ず見直すこと
-approval_markers: [send, publish, post to, dispatch, outbox, email]
+# 承認は発注の宣言（approval_declaration フェンス内の operations）だけで判定する。
+# 自由文の語彙では止まらない。次はその宣言方式の設定:
+# 宣言された操作種のうち承認停止になるもの（既定値）
+approval_required_operations: [external_send, charge, delete, irreversible]
+# 操作種の別名の追加（完全一致トークン -> 正規名）。既定は空
+approval_operation_aliases: {}
+# 宣言フェンスの名前（既定値）
+approval_declaration_fence: approval_declaration
+
+# ホストの引き継ぎマーカーの例（架空の例示です。既定は空＝無効で、
+# 未設定なら引き継ぎマーカーなしとして扱います。導入側のホストが
+# 引き継ぎ文書を使う場合だけ、その末尾マーカーを設定します）
+handoff_marker: "example-handoff:"
 
 # 席プロセスへ渡さない環境変数（資格情報の形をした名前など）
 forbidden_env: []

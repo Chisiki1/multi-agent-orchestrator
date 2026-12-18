@@ -17,6 +17,7 @@ the same pieces for interactive hosts.
 from __future__ import annotations
 
 import argparse
+import copy
 import importlib.metadata as md
 import json
 import os
@@ -27,7 +28,7 @@ import uuid
 from pathlib import Path
 
 import flow
-from config import get_config
+from config import get_config, snapshot_config, use_config
 from graph import Orchestrator, build_graph, describe_outcome, initial_state, write_json
 
 CANON = ["intake", "organize", "design", "implement", "review", "final_check",
@@ -74,12 +75,37 @@ def resolve_run_dir(data_dir: Path) -> Path | None:
 
 
 class RunContext:
-    """Owns one run directory's ``run.json`` metadata."""
+    """Owns one run directory's ``run.json`` metadata.
 
-    def __init__(self, run_dir: Path) -> None:
+    ``self.lock`` guards only the read-modify-write of this run's
+    ``run.json`` inside this process: it is held for the duration of one
+    metadata update and never across a unit's execution, so parallel
+    units are not serialised by it.  Likewise the graph lock in
+    :func:`run_graph` is keyed by checkpoint thread — units on different
+    threads run in parallel; only two invocations of the *same* thread
+    serialise, because a checkpoint thread's state has a single owner at
+    a time.  Nothing here takes a process-wide or production-state lock
+    that would block unit processes against each other; external writes
+    to production state are a separate concern, handled by the state
+    owners themselves.
+
+    ``self.config`` is this run's own deep copy of the configuration.
+    Units never work on the process-wide config object: each unit takes
+    a further deep copy (see :func:`start_unit` / :func:`run_graph`), so
+    a change made inside one unit cannot leak into another unit or back
+    into the shared base.
+    """
+
+    def __init__(self, run_dir: Path, config=None) -> None:
         self.run = Path(run_dir).resolve()
         self.path = self.run / "run.json"
         self.lock = threading.Lock()
+        self.config = copy.deepcopy(config) if config is not None \
+            else snapshot_config()
+
+    def unit_config(self):
+        """A fresh deep copy of this run's config, owned by one unit."""
+        return copy.deepcopy(self.config)
 
     def load(self) -> dict:
         return json.loads(self.path.read_text(encoding="utf-8"))
@@ -214,45 +240,56 @@ def write_unit_run_json(run: Path, thread: str, requires_approval: bool,
 # driving one unit
 # --------------------------------------------------------------------------
 
+# Keyed by checkpoint thread: invocations of *different* units (different
+# threads) never block each other; only the same thread serialises, since
+# its checkpoint state has one owner at a time.
 _GRAPH_LOCKS = flow.KeyedLocks()
 
 
 def run_graph(unit_dir: Path, order_path: Path, order_text: str, thread: str,
               init: dict | None, resume_value=None, *,
-              db_path: Path | None = None, acceptance_stage: bool = False,
-              mock_handler=None) -> dict:
+              db_path: Path | None = None, acceptance_stage: bool = True,
+              mock_handler=None, config=None) -> dict:
     """Invoke the graph once for a unit (fresh, continued, or resumed).
 
     ``init`` is the initial state for a fresh unit; ``resume_value`` resumes
     an interrupt; both ``None`` continues a checkpointed thread. Completed
     stages are not re-run — the checkpointer owns the state.
+
+    The invocation runs under a per-unit deep copy of the configuration
+    (``config`` if given, else a snapshot of the effective config),
+    installed via :func:`config.use_config`: configuration changes made
+    while this unit runs are visible only inside this unit.
     """
     from langgraph.checkpoint.sqlite import SqliteSaver
     from langgraph.types import Command
     unit_dir = Path(unit_dir)
     db = Path(db_path) if db_path else unit_dir / "checkpoints.sqlite"
     cleanup = resume_value is not None or init is None
-    with _GRAPH_LOCKS.get(thread):
-        with SqliteSaver.from_conn_string(str(db)) as saver:
-            orch = Orchestrator(unit_dir, Path(order_path), order_text,
-                                cleanup_stale=cleanup,
-                                acceptance_stage=acceptance_stage,
-                                mock_handler=mock_handler)
-            graph = build_graph(orch).compile(checkpointer=saver)
-            cfg = {"configurable": {"thread_id": thread}}
-            if resume_value is not None:
-                out = graph.invoke(Command(resume=resume_value), cfg)
-            elif init is not None:
-                out = graph.invoke(init, cfg)
-            else:
-                out = graph.invoke(None, cfg)
+    unit_cfg = copy.deepcopy(config) if config is not None \
+        else snapshot_config()
+    with use_config(unit_cfg):
+        with _GRAPH_LOCKS.get(thread):
+            with SqliteSaver.from_conn_string(str(db)) as saver:
+                orch = Orchestrator(unit_dir, Path(order_path), order_text,
+                                    cleanup_stale=cleanup,
+                                    acceptance_stage=acceptance_stage,
+                                    mock_handler=mock_handler)
+                graph = build_graph(orch).compile(checkpointer=saver)
+                cfg = {"configurable": {"thread_id": thread}}
+                if resume_value is not None:
+                    out = graph.invoke(Command(resume=resume_value), cfg)
+                elif init is not None:
+                    out = graph.invoke(init, cfg)
+                else:
+                    out = graph.invoke(None, cfg)
     write_unit_run_json(unit_dir, thread,
                         bool((init or {}).get("requires_approval")), db)
     return out
 
 
 def start_unit(run: RunContext, order_text: str, unit_id: str | None = None,
-               *, acceptance_stage: bool = False, mock_handler=None) -> dict:
+               *, acceptance_stage: bool = True, mock_handler=None) -> dict:
     """Assign, skeleton, and run a fresh unit inside a run. Returns the
     outcome dict (see :func:`graph.describe_outcome`)."""
     unit_id, thread = run.assign_unit(unit_id)
@@ -261,7 +298,10 @@ def start_unit(run: RunContext, order_text: str, unit_id: str | None = None,
     order_path = unit_dir / "ORDER.md"
     order_path.write_text(order_text, encoding="utf-8")
     from graph import needs_approval
-    req = needs_approval(order_text, get_config())
+    # This unit's own deep-copied config: nothing it (or the code it
+    # drives) changes here can leak into another unit or the run's base.
+    unit_cfg = run.unit_config()
+    req = needs_approval(order_text, unit_cfg)
     db = Path(run.load().get("checkpoint_db") or (run.run / "checkpoints.sqlite"))
     flow.write_unit_identity(unit_dir, flow.unit_identity(
         thread=thread, checkpoint_db=str(db), order=str(order_path),
@@ -269,7 +309,7 @@ def start_unit(run: RunContext, order_text: str, unit_id: str | None = None,
     init = initial_state(unit_dir, order_path, thread, req, unit_id=thread)
     out = run_graph(unit_dir, order_path, order_text, thread, init,
                     db_path=db, acceptance_stage=acceptance_stage,
-                    mock_handler=mock_handler)
+                    mock_handler=mock_handler, config=unit_cfg)
     run.mark(unit_id, thread=thread)
     run.sync()
     return describe_outcome(out)
@@ -286,7 +326,10 @@ def main(argv=None) -> int:
     p_run.add_argument("--run-dir", required=True)
     p_run.add_argument("--order", required=True)
     p_run.add_argument("--unit-id", default=None)
-    p_run.add_argument("--acceptance-stage", action="store_true")
+    p_run.add_argument("--acceptance-stage",
+                       action=argparse.BooleanOptionalAction, default=True,
+                       help="run the acceptance stage (default; use "
+                            "--no-acceptance-stage for an explicit opt-out)")
     p_res = sub.add_parser("resume", help="resume a stopped unit with a reply")
     p_res.add_argument("--run-dir", required=True)
     p_res.add_argument("--unit-id", required=True)

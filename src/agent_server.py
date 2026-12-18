@@ -112,6 +112,29 @@ def _db_path(run: RunContext | None, unit_dir: Path | None = None) -> Path:
     return _data_dir() / "checkpoints.sqlite"
 
 
+def _checkpoint_pendings(sessions: dict) -> dict:
+    """Checkpoint-entity pending records, keyed by session id.
+
+    Each value is :func:`interrupts.checkpoint_pending`'s result for the
+    session entry's unit (or None when its checkpoint holds no pending
+    interrupt, or cannot be read).  Passing this map to the pending
+    finders makes the checkpoint entity — not the session entry's
+    display fields — decide what is pending and under which id.
+    """
+    out: dict = {}
+    for sid, e in (sessions or {}).items():
+        entity = None
+        try:
+            if isinstance(e, dict) and e.get("unit_dir") \
+                    and e.get("thread_id"):
+                db = _db_path(_run_for_entry(e), Path(e["unit_dir"]))
+                entity = interrupts.checkpoint_pending(db, e["thread_id"])
+        except Exception:  # noqa: BLE001 - unreadable checkpoint = no entity
+            entity = None
+        out[sid] = entity
+    return out
+
+
 # --------------------------------------------------------------------------
 # outcome bookkeeping
 # --------------------------------------------------------------------------
@@ -280,6 +303,14 @@ def turn(session_id: str, text: str, run: RunContext | None = None) -> dict:
             s0["sessions"][session_id] = entry
             save_sessions(s0)
 
+    # Checkpoint entities for every session: from here on the pending
+    # finders judge by the checkpoint record, not by display fields.
+    cp_map = _checkpoint_pendings(sessions["sessions"])
+    own_entity = cp_map.get(session_id)
+    if own_entity is not None:
+        entry_kind = interrupts.pending_kind(
+            entry, own_entity.get("payload") or own_entity)
+
     chosen_sid, base_entry = None, None
     decision = None
     adjudication_resume = None
@@ -303,7 +334,8 @@ def turn(session_id: str, text: str, run: RunContext | None = None) -> dict:
     # 3) Any approval token matching a pending approval under any session.
     if base_entry is None and tokens:
         for word, cid in reversed(tokens):
-            sid2, e2 = interrupts.find_pending(sessions["sessions"], cid)
+            sid2, e2 = interrupts.find_pending(
+                sessions["sessions"], cid, checkpoint_pendings=cp_map)
             if e2 is not None:
                 chosen_sid, base_entry = sid2, e2
                 decision = "approve" if word == "APPROVE" else "deny"
@@ -313,7 +345,7 @@ def turn(session_id: str, text: str, run: RunContext | None = None) -> dict:
         for m in reversed(list(interrupts.ADJ_TOKEN_RE.finditer(user_text))):
             cid = m.group(1)
             sid2, e2 = interrupts.find_pending_adjudication(
-                sessions["sessions"], cid)
+                sessions["sessions"], cid, checkpoint_pendings=cp_map)
             if e2 is None:
                 continue
             payload = e2.get("adjudication_payload") or {"adjudication_id": cid}
@@ -351,7 +383,9 @@ def turn(session_id: str, text: str, run: RunContext | None = None) -> dict:
                 "message": f"Could not parse the reply for adjudication {aid}. "
                            f"Reply with ADJUDICATE {aid} "
                            "continue|design|organize|abort, or a free-text "
-                           f"ruling starting with the ruling marker."}
+                           "ruling starting with the ruling marker and "
+                           f"explicitly naming the adjudication id {aid} "
+                           "(a ruling without the id is not consumed)."}
     if tokens or (entry and entry.get("pending")):
         return {"status": "refused",
                 "message": "The approval id does not match any pending "
@@ -368,16 +402,33 @@ def turn(session_id: str, text: str, run: RunContext | None = None) -> dict:
     order_text = user_text or text
     if liveness.is_resume_order(order_text):
         try:
-            target = liveness.find_resume_target(
+            candidates = liveness.find_resume_candidates(
                 session_id, _data_dir() / "units", recovery_log_path())
         except Exception as exc:  # noqa: BLE001
             log(f"agent[{session_id}]: resume target lookup failed: "
                 f"{type(exc).__name__}: {exc}")
-            target = None
-        if target is not None:
-            decision_resume = flow.plan_resume(
-                target, interrupts.checkpoint_state,
+            candidates = []
+        target = candidates[0] if candidates else None
+        if candidates:
+            # Competing candidates are decided by identity record +
+            # checkpoint probe; a tie resumes nothing and starts
+            # nothing — the competing plans stay on the log.
+            decision_resume = flow.select_resume_target(
+                candidates, interrupts.checkpoint_state,
                 default_db=str(_db_path(run)))
+            if decision_resume.get("action") == "undecided":
+                log(f"agent[{session_id}]: resume candidates ambiguous: "
+                    f"{decision_resume.get('candidates')}")
+                return {"status": "refused",
+                        "message": "Several recovered units could be the "
+                                   "resume target and the identity records "
+                                   "do not decide between them, so nothing "
+                                   "was resumed or started."}
+            if decision_resume.get("action") == "continue":
+                for cand in candidates:
+                    if cand["unit_dir"] == decision_resume.get("unit_dir"):
+                        target = cand
+                        break
             if decision_resume.get("action") == "continue":
                 unit_dir = Path(decision_resume["unit_dir"])
                 order_path = unit_dir / "ORDER.md"

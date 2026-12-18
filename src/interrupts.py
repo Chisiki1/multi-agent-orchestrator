@@ -14,9 +14,10 @@ stop:
 * parsing the human's reply — strictly: an ``APPROVE <id>`` / ``DENY <id>``
   token or an ``ADJUDICATE <id> <decision>`` token whose id matches the
   pending one. A reply that names a different id, or no id, never resumes
-  anything. Adjudications additionally accept a free-text ruling that
-  starts with the configured marker and unambiguously names one decision
-  through the configured phrase table;
+  anything and leaves the stop pending. Adjudications additionally accept
+  a free-text ruling that starts with the configured marker, explicitly
+  names the pending id, and unambiguously names one decision through the
+  configured phrase table;
 * extracting the user's actual message from host prompt wrappers, so
   history text (which may contain old APPROVE lines) is never matched
   against a pending stop.
@@ -101,9 +102,12 @@ def actual_user_message(text: str) -> str:
     Some hosts restart a session with a long handoff document that ends
     with a marker line (configured as ``handoff_marker``) followed by the
     real message. The history may contain old APPROVE/DENY lines, so only
-    this trailing part is used for reply matching.
+    this trailing part is used for reply matching. When no marker is
+    configured (the default), the text is used as-is, with no splitting.
     """
     marker = get_config().handoff_marker
+    if not marker:
+        return (text or "").strip()
     ms = list(re.finditer(re.escape(marker), text or "", re.I))
     if ms:
         return text[ms[-1].end():].strip()
@@ -114,8 +118,51 @@ def actual_user_message(text: str) -> str:
 # pending representation on session entries
 # --------------------------------------------------------------------------
 
-def pending_kind(entry: dict) -> str | None:
-    """Which kind of stop a session entry is waiting on, if any."""
+def checkpoint_pending(db_path, thread_id: str) -> dict | None:
+    """The pending stop as recorded in the checkpoint itself, or None.
+
+    This is the entity behind any display of a pending stop: the kind,
+    the stable id and the payload are read out of the checkpoint's
+    pending interrupt (via :func:`load_pending_interrupt`), never from a
+    session entry's display fields.  Returns
+    ``{"kind", "id", "payload"}`` or None when the checkpoint holds no
+    pending interrupt for the thread.
+    """
+    payload = load_pending_interrupt(db_path, thread_id)
+    if not isinstance(payload, dict):
+        return None
+    kind = payload.get("kind")
+    if kind not in ("approval", "adjudication"):
+        if payload.get("adjudication_id"):
+            kind = "adjudication"
+        elif payload.get("approval_id"):
+            kind = "approval"
+        else:
+            return None
+    pid = payload.get("adjudication_id") if kind == "adjudication" \
+        else payload.get("approval_id")
+    if not pid:
+        return None
+    return {"kind": kind, "id": str(pid), "payload": payload}
+
+
+def pending_kind(entry: dict, checkpoint_payload: dict | None = None) -> str | None:
+    """Which kind of stop a session entry is waiting on, if any.
+
+    When ``checkpoint_payload`` (the pending interrupt read back from the
+    checkpoint) is supplied, it decides: a display field on the session
+    entry is not a signal.  Without it, the entry's own persisted fields
+    are used, as before.
+    """
+    if isinstance(checkpoint_payload, dict):
+        kind = checkpoint_payload.get("kind")
+        if kind in ("approval", "adjudication"):
+            return kind
+        if checkpoint_payload.get("adjudication_id"):
+            return "adjudication"
+        if checkpoint_payload.get("approval_id"):
+            return "approval"
+        return None
     if not entry or not entry.get("pending"):
         return None
     kind = entry.get("pending_kind")
@@ -128,17 +175,51 @@ def pending_kind(entry: dict) -> str | None:
     return None
 
 
-def find_pending(sessions: dict, cid: str):
-    """Find the session entry waiting on approval id ``cid``."""
+def _entity_pending(checkpoint_pendings, sid):
+    """The checkpoint-entity pending record for a session, if supplied."""
+    if isinstance(checkpoint_pendings, dict):
+        return checkpoint_pendings.get(sid)
+    return None
+
+
+def find_pending(sessions: dict, cid: str, checkpoint_pendings: dict | None = None):
+    """Find the session entry waiting on approval id ``cid``.
+
+    When ``checkpoint_pendings`` (session id -> :func:`checkpoint_pending`
+    result) is supplied, the checkpoint entity decides both whether the
+    entry is pending and which id it waits on; the entry's display
+    ``pending`` flag is not used as a signal.
+    """
     for sid, e in sessions.items():
+        entity = _entity_pending(checkpoint_pendings, sid)
+        if entity is not None:
+            if entity.get("kind") == "approval" \
+                    and str(entity.get("id")) == str(cid):
+                return sid, e
+            continue
+        if checkpoint_pendings is not None:
+            continue
         if e.get("pending") and str(e.get("pending_approval_id")) == str(cid):
             return sid, e
     return None, None
 
 
-def find_pending_adjudication(sessions: dict, cid: str):
-    """Find the session entry waiting on adjudication id ``cid``."""
+def find_pending_adjudication(sessions: dict, cid: str,
+                              checkpoint_pendings: dict | None = None):
+    """Find the session entry waiting on adjudication id ``cid``.
+
+    With ``checkpoint_pendings`` supplied, the checkpoint entity decides
+    (see :func:`find_pending`); otherwise the entry's persisted fields do.
+    """
     for sid, e in sessions.items():
+        entity = _entity_pending(checkpoint_pendings, sid)
+        if entity is not None:
+            if entity.get("kind") == "adjudication" \
+                    and str(entity.get("id")) == str(cid):
+                return sid, e
+            continue
+        if checkpoint_pendings is not None:
+            continue
         if not e.get("pending"):
             continue
         if pending_kind(e) != "adjudication":
@@ -272,7 +353,9 @@ def format_adjudication_question(p: dict) -> str:
         f"Requested ruling: {objection.get('requested_ruling')}\n"
         f"Reply: ADJUDICATE {aid} continue|design|organize|abort\n"
         f"or a free-text ruling starting with \"{cfg.ruling_marker}\" "
-        "(for example: send it back to design)."
+        f"and explicitly naming the adjudication id {aid} "
+        "(for example: send it back to design). "
+        "A free-text ruling that does not name the id is not consumed."
     )
 
 
@@ -280,9 +363,13 @@ def parse_adjudication_reply(text: str, payload: dict,
                              allow_free_text: bool = True) -> dict | None:
     """Turn a human reply into an adjudication resume value, or None.
 
-    Strict rules: an explicit token must name the pending id; a free-text
-    ruling must start with the configured marker, must not name a *different*
-    adjudication id, and must match exactly one decision's phrases.
+    Strict rules: the reply is consumed only when it explicitly names
+    the pending adjudication id and that id matches the pending record.
+    An explicit token must name the pending id; a free-text ruling must
+    start with the configured marker, must explicitly name the pending
+    id (naming a different id, or no id at all, is never consumed), and
+    must match exactly one decision's phrases.  A reply that is not
+    consumed leaves the stop pending, untouched.
     """
     if not isinstance(payload, dict):
         return None
@@ -306,7 +393,8 @@ def parse_adjudication_reply(text: str, payload: dict,
         if cfg.ruling_marker not in text:
             return None
         ids = set(ADJ_ID_RE.findall(text))
-        if ids and str(aid) not in ids:
+        if str(aid) not in ids:
+            # Missing id, or only a different id named: not consumed.
             return None
         hits = [d for d, phrases in cfg.ruling_phrases.items()
                 if any(phrase in text for phrase in phrases)]
@@ -330,6 +418,60 @@ def reply_tokens(text: str) -> list[tuple[str, str]]:
     """All (APPROVE|DENY, approval-id) tokens in a reply, in order."""
     return [(m.group(1).upper(), m.group(2))
             for m in TOKEN_RE.finditer(text or "")]
+
+
+def parse_approval_reply(text: str, payload: dict) -> dict | None:
+    """Turn a human reply into an approval resume value, or None.
+
+    Consumed only when the reply's last APPROVE/DENY token explicitly
+    names the pending record's approval id and the two match.  A reply
+    with no token, or whose token names a different id, returns None:
+    nothing is consumed and the stop stays pending.
+    """
+    if not isinstance(payload, dict):
+        return None
+    aid = payload.get("approval_id") or payload.get("pending_approval_id")
+    if not aid:
+        return None
+    tokens = reply_tokens(text)
+    if not tokens:
+        return None
+    word, cid = tokens[-1]
+    if str(cid) != str(aid):
+        return None
+    return {"decision": "approve" if word == "APPROVE" else "deny",
+            "approval_id": str(aid), "source": "token"}
+
+
+def assess_reply(text: str, *, kind: str, pending_id) -> dict:
+    """Record-shaped verdict on whether a reply may be consumed.
+
+    Returns ``{"consume": bool, "reason": ..., "pending_id": ...}`` where
+    ``reason`` is one of ``matched`` / ``missing_id`` / ``id_mismatch`` /
+    ``no_pending_id``.  Callers that do not consume keep the pending
+    record as-is and can log this verdict; the pending record itself is
+    the source of the id compared against, never a display field.
+    """
+    if not pending_id:
+        return {"consume": False, "reason": "no_pending_id",
+                "pending_id": None}
+    if kind == "adjudication":
+        ids = set(ADJ_ID_RE.findall(text or ""))
+        if str(pending_id) in ids:
+            return {"consume": True, "reason": "matched",
+                    "pending_id": str(pending_id)}
+        return {"consume": False,
+                "reason": "id_mismatch" if ids else "missing_id",
+                "pending_id": str(pending_id)}
+    tokens = reply_tokens(text)
+    if not tokens:
+        return {"consume": False, "reason": "missing_id",
+                "pending_id": str(pending_id)}
+    if str(tokens[-1][1]) == str(pending_id):
+        return {"consume": True, "reason": "matched",
+                "pending_id": str(pending_id)}
+    return {"consume": False, "reason": "id_mismatch",
+            "pending_id": str(pending_id)}
 
 
 def format_done(o: dict) -> str:
