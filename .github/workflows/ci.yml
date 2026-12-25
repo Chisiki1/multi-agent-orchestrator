@@ -25,3 +25,6 @@ jobs:
 
       - name: Run the minimal end-to-end example
         run: python examples/minimal_run.py
+
+      - name: Run the regression gate (tests + offline evaluation)
+        run: bash scripts/run_v5_gate.sh
