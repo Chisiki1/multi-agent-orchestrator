@@ -1,119 +1,124 @@
-# Multi-Agent Orchestrator (multi-agent-orchestrator)
+# Multi-Agent Orchestrator
 
-Design of a multi-agent orchestrator that enforces role division, remands, approval, and self-improvement through mechanical gates rather than conventions
+A thin, deterministic kernel for running long multi-model work units, with frozen contracts, evidence-based verification, and resumable checkpoints.
 
-**English** | [日本語](README.ja.md)
+[日本語版 README](README.ja.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
-[![CI](https://github.com/Chisiki1/multi-agent-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/Chisiki1/multi-agent-orchestrator/actions/workflows/ci.yml)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
+![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)
 
-This is a set of design documents and a reference implementation for an orchestrator that assigns roles to multiple LLM agents and carries one unit of work through a chain of stages — intake, organization, design, implementation, verification, closure — to completion.
+The unit of work is a single order. The order is frozen into a contract before anything runs; models then work inside that contract as replaceable seats, and a separate verifier judges the artifacts against the frozen acceptance criteria. Progress, budgets, approvals and stops are decided by deterministic code, not by a model's judgment: when a unit stops, it stops with a report that says why, what is still open, and what decision is needed.
 
-Three ideas sit at the center:
+Three ideas carry the design:
 
-- **Divide by role, connect by structure.** Design, implementation, organization, and judgment are assigned to separate seats (agents). Flow, remands, dissent, and approval between seats are defined as graph structure. The next step is decided by the structure, not by how the conversation happens to go.
-- **Do deterministically whatever can be done deterministically.** Counting, collation, and format validation are implemented as code, not delegated to an LLM. A seat's work is limited to what requires interpreting intent, meaning, and sufficiency.
-- **Capture learning at the exit, promote it only with evidence.** Learning is captured when a unit closes, and only corroborated items are distributed to later units. Capture is synchronous and deterministic; drafting proposals goes to a deferred queue, so a seat's response never blocks closure.
+- **Freeze the order before the work.** The contract (goal, acceptance criteria, allowed paths, budget, operations that need approval) is normalized and hashed at intake. If the hash no longer matches, the unit refuses to start; if the goal or the criteria are missing, intake returns questions instead of starting.
+- **Verify against the contract, escalate by the ledger.** A verifier seat judges artifacts against the frozen criteria. Findings are recorded in an issue ledger keyed by a stable fingerprint; attempt counts are never reset by a partial pass, and escalation follows a fixed ladder — rework, re-plan, then a host decision — with budgets, a round cap and no-progress detection as independent stops.
+- **Keep the state thin and the artifacts hashed.** The graph state carries identifiers, hashes, counters and short references only. Bodies live in an artifact store and are re-verified by hash, so a unit can be resumed, audited and handed over without trusting anyone's summary of it.
 
 ## Quickstart
 
-Requires Python 3.12+. The reference implementation runs end to end with mock seats — no external service is required.
-
-Create and activate a virtual environment first:
+Python 3.12 or later. From the repository root:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate       # Windows: .venv\Scripts\activate
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-python examples/selftest.py     # protocol-level checks
-python examples/minimal_run.py  # a full unit cycle with mock seats
+
+# Protocol-level checks (no graph run, no external service)
+python examples/selftest.py
+# ... ends with: SELFTEST OK: all checks passed
+
+# A full unit cycle with scripted seats, including the approval interrupt
+python examples/minimal_run.py
+# ... ends with: OK: full cycle completed under ...
+
+# The regression gate: the test suite plus the offline evaluation
+bash scripts/run_v5_gate.sh
 ```
 
-If your environment has no `python` command, use `python3` instead.
+An order is a JSON object (see [examples/order.example.json](examples/order.example.json)); a seat plan is a JSON object too (see [examples/seat_plan.example.json](examples/seat_plan.example.json)). Both are read by the same loaders the kernel itself uses:
 
-On success, `selftest.py` ends with `SELFTEST OK: all checks passed`, and `minimal_run.py` stops once at the approval interrupt, resumes after approval, and ends with a completed status (`pass`) and the line `OK: full cycle completed under ...`.
-
-`minimal_run.py` writes its artifacts under its work directory: by default a fresh temporary directory (for example `/tmp/orchestrator-minimal-…`, printed in the final line); pass a work directory as the first argument (`python examples/minimal_run.py <work-dir>`) to choose where they go.
+```bash
+python -m orchestrator_v5 eval --root ./eval-state --out eval.json
+python -m orchestrator_v5 status --root ./state --unit-id <unit-id>
+# Running a unit needs a seat driver supplied by the deployment
+# (a directory containing a `seat` module — see Seats and roles):
+python -m orchestrator_v5 run --order order.json --root ./state --src-dir ./driver
+```
 
 ## Key Features
 
-- **Item gate for closure**: The aim of a request is converted into per-item arrival conditions, and the closure result (pass / partial / fail) is decided by collating each item against its evidence. A unit closes as a pass only when every item is reached and the closure bundle — result, verification evidence, distillation, and judgments — is complete; a shortfall downgrades the recorded result. (See [Graph design](docs/graph-design.en.md), "Stage composition" and "Edges and remands")
-- **Approval by declaration**: Whether approval is required is decided from a machine-readable `approval_declaration` fence in the request that declares operations (kind and destination). Approval-required operations are external sending, charges, deletion, and irreversible changes; a malformed declaration or an unknown operation kind fails closed and requires approval. Replies to approval and adjudication prompts are consumed only when they name the pending item's stable identifier and it matches. (See [Graph design](docs/graph-design.en.md), "Dissent and approval (interrupts)")
-- **Remands wired with findings**: A remand returns to its owner with a reason classification and a failure fingerprint. Review findings — what is wrong, why, and how to fix it — travel together with the review document's location and the design document's location into the next implementation request, and the fix scope is those findings. A round trip whose artifacts are byte-identical to the previous round is detected as an unchanged round trip, fingerprinted, and escalated one level at a time. (See [Graph design](docs/graph-design.en.md), "Edges and remands")
-- **Self-improvement built in**: Capture, proposal, judgment, and distribution of learning are components inside the unit's closure process. Capture is synchronous and deterministic; proposals go to a deferred queue and are recovered at the next unit's organization stage or by periodic evaluation, so closure completes with deterministic processing alone. Deferrals are accepted only with a reason, an owner, and a processing condition, and closure collates that every residual item has an owner. Repeated premise errors are ticketed as repair work. (See [Self-improvement](docs/self-improvement.en.md))
-- **Liveness from measured progress**: A seat call continues while progress evidence — workspace file changes, output growth, seat-side counters — keeps arriving, up to a hard cap; it is cut off only after progress has stopped for the configured idle window. Unit liveness is likewise judged from the records themselves (checkpoints and closure records), and pending items are read from the checkpoint entity, with display fields used only as a progress guide. (See [Operations](docs/operations.en.md), "Liveness judgment: by measured progress")
-- **Three-stage fallback chains**: Each seat can declare an ordered chain of routes. A call advances to the next route only on usage-limit, authentication, or billing failures, and a failed route is never retried within the same call; every attempt is recorded with its route, model, and failure category. The standard shape is: primary route, an alternative route (the same model over a different route), then a reserve route (a different model). (See [Seats and role division](docs/seats-and-roles.en.md), "Fallback chains")
-- **Resume with target selection and code reload**: The resume target is decided only from the unit's identity record and its checkpoint state. A probe result outside the accepted live states, a probe error, or an unknown state starts the work as new; competing candidates are scored deterministically on identity evidence, and an unbreakable tie resumes nothing and records the conflict. The resume plan reloads code the unit itself rewrote before closure. Recently created pending approval records are protected by a grace period during recovery sweeps. (See [Graph design](docs/graph-design.en.md), "Checkpoints and resume", and [Operations](docs/operations.en.md))
-- **Time accounting and efficiency self-detection**: Closure records carry per-stage durations, remand counts by reason, rework time and its ratio, and an automatic efficiency verdict; a verdict of concern is captured into the self-improvement loop as a finding. Per-seat records (assignments, remands received, unchanged round trips, fallbacks) are measured the same way, and a seat whose unchanged round trips repeat is raised as a capture. (See [Operations](docs/operations.en.md), "Cost and resource measurement")
-- **Per-unit configuration isolation**: Each unit runs with its own deep-copied configuration, so one unit's changes never leak into another unit or the base configuration. Locks guard only short record read/write sections and per-thread checkpoints, so units run in parallel while writes from outside a unit into production state stay blocked at the wiring level. (See [Seats and role division](docs/seats-and-roles.en.md) and [Operations](docs/operations.en.md))
-- **Workspaces outside the main tree**: Seat processes receive a git ceiling set to their own workspace, so repository discovery stops at the workspace boundary. The recommended layout places unit workspaces outside the orchestrator's own git tree. (See [Operations](docs/operations.en.md))
-- **Replaceable seats**: A seat is defined by an adapter interface (startup, input/output, capability declaration), and the agent implementation sitting in it can be swapped. The design works with any model or product that satisfies the interface. (See [Seats and role division](docs/seats-and-roles.en.md), "The seat adapter interface")
-- **Update discipline**: Dependency versions are pinned to audited ones, and upgrades happen manually, only after a diff audit (telemetry, access to credentials, permissions, compatibility). Telemetry stays off at all times. (See [Update policy](docs/update-policy.en.md), "Discipline" and "Diff audit")
+1. **Frozen contracts.** An order is normalized and frozen into a contract with a content hash. Intake re-verifies the hash before starting, and a missing goal or acceptance criteria produces questions, not a guess. See [Graph and state design](docs/graph-design.en.md#contracts-and-intake).
+2. **Approval only where the contract asks.** Operations listed in the contract's `approvals_required` stop at an approval interrupt after planning and before any work runs. A reply is consumed only when its identifier matches the pending item exactly and its value is one of the typed options: a denial closes the unit as aborted with a result record, and an invalid reply (wrong identifier, out-of-set value, free text) is not consumed at all — the unit pauses with a stop report and the item stays pending. See [Graph and state design](docs/graph-design.en.md#interrupts-approval-and-host-decisions).
+3. **An issue ledger that does not forget.** Verification findings are keyed by a stable fingerprint of their reason and subjects. A partial pass never resets an issue's attempt count, and the escalation ladder — rework, re-plan, host decision — is deterministic. See [Graph and state design](docs/graph-design.en.md#verification-and-the-issue-ledger).
+4. **Independent verification against the frozen criteria.** The verifier judges artifact references (path plus SHA-256) against the contract's acceptance criteria and returns structured findings; an unstructured or failed verifier reply is itself recorded as a finding, never as a pass. See [Graph and state design](docs/graph-design.en.md#verification-and-the-issue-ledger).
+5. **Per-unit budgets that stop, not loop.** Tokens, seat calls, wall time, artifact bytes and rounds are bounded per unit. Exceeding any of them pauses the unit and writes `stop_report.json` with the reason, the open issues and the pending decision. See [Operations](docs/operations.en.md#budgets-and-stop-reports).
+6. **Thin state, hashed artifacts.** Graph state holds IDs, hashes, counters and short references; bodies are stored as files with SHA-256 references that are re-verified on read, and store paths cannot escape the unit directory. See [Graph and state design](docs/graph-design.en.md#how-state-is-held).
+7. **Fixed seats per role.** Each role's model is fixed by a validated seat plan; there is no per-request model router and no model self-selection. Intake classification is a deterministic keyword rule set (Japanese and English) that selects a workflow template — never a model. See [Seats and roles](docs/seats-and-roles.en.md#the-fixed-seat-plan).
+8. **Templates per kind of work.** Investigation fans out to parallel research questions and synthesizes the answers; implementation and review run parallel work packages whose declared write scopes are validated first, with overlapping scopes coalesced into a single package before anything runs. Small implementations skip the planning step. See [Graph and state design](docs/graph-design.en.md#stage-composition-and-templates).
+9. **Liveness from heartbeat files.** Every stage writes a heartbeat; the watchdog judges a unit stale from the age of its heartbeat file and excludes finished units, never trusting a "running" flag alone. See [Operations](docs/operations.en.md#liveness).
+10. **Knowledge captured at the exit, inert until promoted.** At closure, still-open issues become playbook candidates, with the unit's artifact paths attached as evidence references. A candidate affects nothing until a caller explicitly promotes it — the promotion and its recorded reason stay in the entry — and at most three relevant entries are injected into a later unit's planning. The kernel keeps no effect counters and claims no measured learning effect. See [Self-improvement loop](docs/self-improvement.en.md).
+11. **Resume across processes.** Each unit has its own SQLite checkpoint file. A unit interrupted in one process — for an approval, a host decision, or a crash — resumes in another process from the checkpoint alone. See [Graph and state design](docs/graph-design.en.md#checkpoints-and-resume).
+12. **Usage counted once.** Seat drivers may report usage in their own vocabulary (for example camelCase `totalTokens`); the adapter normalizes it at the boundary, and the token total prefers the explicit total — never the total plus its parts. Regression tests pin both the driver-vocabulary shape and the shape that would double-count. See [Seats and roles](docs/seats-and-roles.en.md#the-seat-interface).
 
 ## Overview
 
-Work is handled in **units**, each a single bundle of work. A unit advances through **stages** (nodes of the graph), and each stage is owned by a **seat** — an agent carrying a role. When verification rejects an artifact, a remand edge returns it to the responsible stage; before external sending, charges, or irreversible operations, an approval interrupt halts execution. The final closure is a gate: only a unit whose result, evidence, distillation, and judgments are complete passes through it.
-
 ```mermaid
-flowchart LR
-    A[Intake] --> B[Organization]
-    B --> C[Design]
-    C --> D[Implementation]
-    D --> E[Verification<br/>deterministic checks]
-    E --> F[Review]
-    F -->|pass| G[Final collation]
-    F -->|remand: with reason classification| D
-    F -->|error in the tests themselves| C
-    G --> H{Approval required?}
-    H -->|yes| I[Approval<br/>halted by interrupt]
-    I -->|approved| J[Sending]
-    H -->|no| K
-    J --> K[Closure<br/>gate: result, evidence, distillation, judgments]
-    K --> L[Report]
-    D -.->|dissent| M[Adjudication<br/>halted by interrupt]
-    M -.->|adjudication returns to state| D
+flowchart TD
+    A["Order (JSON)"] --> B["Intake: freeze the contract<br/>(hash check; missing fields become questions)"]
+    B --> C["Plan: packages or research questions<br/>(responsibility record; playbook injection)"]
+    C --> D{"Contract lists<br/>approvals_required?"}
+    D -- yes --> E["Approval interrupt<br/>(typed reply, exact identifier)"]
+    E -- approve --> F["Dispatch"]
+    E -- deny --> Y["Close as aborted<br/>(result record)"]
+    D -- no --> F
+    F --> G["Work packages / research<br/>(parallel; write scopes validated)"]
+    G --> H["Verify against the frozen criteria"]
+    H -- pass --> I["Close: result record,<br/>knowledge candidates captured"]
+    H -- fail --> J["Issue ledger"]
+    J --> K{"Escalation ladder"}
+    K -- rework --> F
+    K -- re-plan --> C
+    K -- attempts / rounds / budget / no progress --> L["Host decision interrupt<br/>(continue / design / organize / abort)"]
+    L -- continue, design, organize --> F
+    L -- abort --> Z
 ```
-
-The design assumes a graph execution framework that provides state, nodes, conditional edges, and interrupts (e.g. LangGraph). Details, including the state transition diagram, are in [Graph design](docs/graph-design.en.md).
 
 ## Documents
 
-| Document | What it covers |
-|---|---|
-| [Graph design](docs/graph-design.en.md) | How state is held, stage composition, edges and remands, dissent and approval interrupts, checkpoints and resume, the state transition diagram |
-| [Seats and role division](docs/seats-and-roles.en.md) | How roles are divided, the seat roster, the seat adapter interface, handoffs and material requests, artifact declarations |
-| [Self-improvement](docs/self-improvement.en.md) | How learning is captured, proposed, judged (six verbs), and distributed; firing points, metabolism design, wiring completeness |
-| [Update policy](docs/update-policy.en.md) | Version pinning, diff audit viewpoints and procedure, the telemetry policy |
-| [Operations](docs/operations.en.md) | Liveness judgment (measured progress), cost and resource measurement, the form of reports |
-| [Configuration example](examples/config.example.yaml) | A generalized, fictional example showing the overall shape of the configuration |
+| Document | Contents |
+| --- | --- |
+| [Graph and state design](docs/graph-design.en.md) ([日本語](docs/graph-design.md)) | How state is held, contracts and intake, stage composition and templates, verification and the issue ledger, interrupts, budgets, checkpoints and resume, the state transition diagram |
+| [Seats and roles](docs/seats-and-roles.en.md) ([日本語](docs/seats-and-roles.md)) | The five roles, the fixed seat plan, classification as template selection, the seat interface and usage normalization, the scripted seat, the external-driver adapter, the scope of route fallback |
+| [Self-improvement loop](docs/self-improvement.en.md) ([日本語](docs/self-improvement.md)) | The two layers (event log and playbook), candidate capture at close, promotion and retirement, injection into planning, what is deliberately not measured |
+| [Update policy](docs/update-policy.en.md) ([日本語](docs/update-policy.md)) | Pinning the foundation's versions, the diff audit before a raise, telemetry always off, the premise check when versions move |
+| [Operations](docs/operations.en.md) ([日本語](docs/operations.md)) | Liveness from heartbeat files, budgets and stop reports, reading a unit's state, the scope of progress visibility, idempotency |
 
 ## Code
 
-The reference implementation lives in `src/` and runs end to end with mock seats — no external service is required:
+The kernel is the `orchestrator_v5` package (19 modules, about 2,600 lines). The load-bearing modules:
 
-- `src/config.py` — every environment-specific value (directories, seat commands, vocabularies, the approval-required operation set) as configuration; each unit receives its own copy. Load a configuration file (such as `examples/config.example.yaml`) with `OrchestratorConfig.load(path)` from this module, or pass no path and set the `ORCHESTRATOR_CONFIG` environment variable to the file's path.
-- `src/accounting.py` — time accounting, efficiency self-detection, and per-seat performance measurement from stage events (standard library only, no side effects).
-- `src/graph.py` — the unit graph: stages, verification, rejection routing, approval/adjudication interrupts, checkpointed resume.
-- `src/flow.py` — stage plans, the stage ledger and reuse verification, failure fingerprinting and routing, split tests.
-- `src/seats.py` — the seat interface: mock seats, a generic command seat, and an ACP adapter example.
-- `src/self_improvement.py`, `src/proposer.py`, `src/live_wiring.py` — the self-improvement loop (capture → propose → validate → apply) and its wiring into unit closure.
-- `src/playbook.py` — playbook selection and injection.
-- `src/interrupts.py`, `src/liveness.py`, `src/agent_server.py` — the human-stop plumbing, progress-based liveness and recovery, and an ACP agent server.
-- `src/runner.py` — run metadata and a small CLI driver.
+- `graph.py` — the stage graph: intake, plan, approval gate, dispatch, work/research, join, verify, host decision, close, stop
+- `contracts.py` — contract freezing and hash verification; budget key validation
+- `ledger.py` — the issue ledger: fingerprints, attempt counts, the escalation ladder
+- `host.py` — the host gateway: order validation and strict decision parsing
+- `store.py` — the artifact store: SHA-256 references, verification, path containment
+- `seat_plan.py` / `seats.py` — the fixed seat plan and the seat runtimes (scripted seat, external-driver adapter, usage normalization in `models.py`)
+- `runtime.py` — per-unit checkpoints, start / resume / status, transient-error retry
+- `watchdog.py` / `knowledge.py` / `evaluation.py` — heartbeat liveness, the playbook, the offline evaluation harness
 
-See the Quickstart above for how to run the examples.
+`tests/` holds the test suite (38 tests) and `scripts/run_v5_gate.sh` runs the suite plus the offline evaluation (5 cases) as one gate.
 
 ## Status
 
-This repository contains the design documents and the reference implementation, with every environment-specific value separated into configuration.
-
-The applied foundation is pinned in `requirements.txt`: the graph execution framework at version 1.3.1, its SQLite checkpoint package at version 3.1.3, and PyYAML at version 6.0.4, on Python 3.12+. The premise review concluded that the current foundation stays in place and is complemented where it falls short (declaration-based approval, item gates, measured-progress liveness, and accounting are implemented in this repository), with version raises applied only after a diff audit (see [Update policy](docs/update-policy.en.md)). The acceptance-check stage is enabled by default on every launch path, so the gate level is the same however a unit is started.
+- Verified scope: the test suite and the offline evaluation run without any external service and pass as shipped (`bash scripts/run_v5_gate.sh`). The foundation is pinned in `requirements.txt`: LangGraph 1.3.5 and langgraph-checkpoint-sqlite 3.2.0 on Python 3.12+.
+- Driving real agent products requires a seat driver supplied by the deployment (a module named `seat` with the interface described in [Seats and roles](docs/seats-and-roles.en.md#adapter-for-an-external-acp-seat-driver)); the kernel ships the adapter and the scripted seat used by the tests and the evaluation.
+- Stated plainly, this version does not include: a multi-route seat fallback chain (only transient-error retry is built in), an operations-window or chat integration, or a push notification channel — progress is visible through the state files and the CLI status. This repository states no comparative benchmark numbers; its reproducible gate is the test suite and the offline evaluation.
 
 ## Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report issues, propose changes, set up a development environment, and run the checks.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-MIT License (see [LICENSE](LICENSE)).
+MIT — see [LICENSE](LICENSE).

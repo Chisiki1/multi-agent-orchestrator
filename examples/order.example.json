@@ -1,0 +1,25 @@
+{
+  "acceptance_criteria": [
+    "the report command accepts --format text|json and defaults to text",
+    "the user guide documents the new option",
+    "the existing report tests still pass"
+  ],
+  "allowed_paths": [
+    "src/report.py",
+    "docs/user-guide.md"
+  ],
+  "approvals_required": [
+    "external_send"
+  ],
+  "budget": {
+    "max_tokens": 250000,
+    "max_wall_seconds": 1800
+  },
+  "constraints": [
+    "do not change the default output format"
+  ],
+  "goal": "the report command supports --format and the guide describes it",
+  "request_text": "Add a --format option to the report command and update the user guide",
+  "size": "normal",
+  "work_kind": "implementation"
+}

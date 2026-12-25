@@ -1,3 +1,5 @@
-langgraph==1.3.1
-langgraph-checkpoint-sqlite==3.1.3
-PyYAML==6.0.4
+# Orchestrator v5 core (Python 3.12)
+langgraph==1.3.5
+langgraph-checkpoint-sqlite==3.2.0
+# Only needed by LegacySeatAdapter when real ACP seats are used:
+agent-client-protocol==1.1.0

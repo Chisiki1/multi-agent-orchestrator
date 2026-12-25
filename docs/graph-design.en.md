@@ -1,165 +1,80 @@
-# Graph Design
+# Graph and state design
 
-The core of the orchestrator is a graph that executes work as a chain of **stages** (nodes). This document defines how state is held, how stages are composed, edges and remands, dissent and approval interrupts, and checkpoints and resume.
+## How state is held
 
-## Design principles
+The graph state (`V5State`) carries only identifiers, hashes, counters and short references. Bodies — plans, artifacts, verification results — live as files in the artifact store, and the state holds their references (path, SHA-256, byte count, kind). References are re-verified by hash whenever they are read back, so nothing has to trust a summary of the state. Store paths are contained inside the unit's directory; a path that escapes it is refused.
 
-- **State holds references only.** Artifacts themselves live as files; the state carries only references of the form "path and hash". Keeping artifact contents on the file side keeps checkpoints small and resume fast.
-- **Gates and evidence standards are fixed in common across all units.** How a stage is produced (built new / fixed by diff / reused from an accepted result), which seat owns it, the depth of external gathering, and the width of parallelism may be adjusted per unit plan. The composition of the gates, and the level of evidence a pass requires, are fixed in common across all units. A passed closure is put in a form where it can be mechanically collated that it went through every gate.
-- **Cutoffs are decided by structure.** Remands carry no fixed count limit. Instead, when the same failure recurs after having been returned to its owner once, the problem is treated as lying upstream rather than in that stage, and is raised one level, eventually reaching adjudication. Convergence is judged by the identity of failures.
+Each unit has its own place: under `units/<unit-id>/` sit the checkpoints, the artifacts, the working directory, `status.json` (a mirror of the state), `pending-decision.json` (a mirror of the pending decision), `stop_report.json` (on stop) and `result.json` (on close). At the state root, `events.jsonl` is an append-only event log for all units.
 
-## What the state holds
+## Contracts and intake
 
-| Item | Contents |
-|---|---|
-| Unit identifier | An ID that uniquely points to the unit |
-| Request text | The original request, kept without paraphrase |
-| Goal, acceptance conditions, constraints | The arrival conditions fixed by the organization stage |
-| Unit type | A classification such as research / new feature / defect fix / verification / operations / restructuring (validated as an enumerated value) |
-| Current stage | The execution position |
-| References to artifacts | Paths and hashes. Contents are not stored here |
-| Handoff | Per-stage assumptions, rejected alternatives, sticking points, and notes for the next seat (kept in a separate field from artifacts) |
-| Remand history | Reason classifications and failure fingerprints (which stage, which shape of failure) |
-| Dissent | Structured dissent and its adjudication |
-| Cost and elapsed time | Per-seat totals (see [Operations](operations.en.md)) |
-| Closure record | Result, collation evidence, and the processing state of self-improvement |
+An order is a JSON object: `unit_id` (optional), `request_text`, `goal`, `acceptance_criteria`, `constraints`, `allowed_paths`, `work_kind`, `size`, `budget`, `approvals_required`.
 
-The state is persisted as a checkpoint at each stage. After a restart, execution resumes from the last saved point.
+Intake normalizes the order and freezes it as a contract. Freezing means rendering the contract as canonical JSON and taking its SHA-256. The hash is re-verified before the unit starts; on a mismatch the unit pauses with the reason `contract_hash_mismatch`. An order missing `goal` or `acceptance_criteria` never starts: intake returns questions for the missing fields (`NeedInput`).
 
-## Stage composition
+`work_kind` and `size` are used as given when the host supplies them as validated structured values, and otherwise chosen by the deterministic classification (see [Seats and roles](seats-and-roles.en.md#classification-selects-templates-not-models)). The `budget` keys are a fixed set (`max_tokens`, `max_seat_calls`, `max_wall_seconds`, `max_artifact_bytes`, `max_rounds`, `max_issue_attempts`, `no_progress_limit`); unknown keys are rejected.
 
-| Stage | Owner | Input | Output / judgment |
-|---|---|---|---|
-| Intake | Deterministic processing | Request text | Unit registration, state initialization |
-| Organization | Organization seat | Request text | Goal, acceptance conditions, constraints; unit type fixed; stage plan |
-| Design | Design seat | Organization artifacts | Design document, acceptance tests, artifact declaration, specification-to-test mapping table |
-| Implementation | Implementation seat | Design and tests | Artifacts, change handoff |
-| Fast check | Deterministic processing | Artifacts | Syntax, static checks, scope, and handoff format validation (does not include running the acceptance tests) |
-| Acceptance check | Deterministic processing | Artifacts and acceptance tests | Acceptance test results. Execution is consolidated into this stage; seats read the logs |
-| Coverage collation | Organization seat + deterministic processing | Mapping table | Existence collation of the mapping table (processing) and notes on semantic gaps (organization seat). Done against the design artifacts without adding a stage |
-| Review | Review seat (fresh context) | Execution logs, the previous remand's points, a facts-only handoff, the diff, the mapping table | Pass / remand (with reason classification). Its work is judging coverage of specification and tests, and semantic errors the tests cannot catch (test execution belongs to the deterministic stages) |
-| Final collation | Deterministic processing | All artifacts | Deterministic collation placed before approval and sending |
-| Approval | Approver (human) | Collation result | Approve / deny. Covers external sending, charges, and irreversible operations only |
-| Sending | Deterministic processing | Approved artifacts | Sending record. Runs only after final collation and approval |
-| Closure | Deterministic processing | The unit's full record | Closure record. Learning capture happens here, synchronously and deterministically; proposals go to a deferred queue (see [Self-improvement](self-improvement.en.md)) |
-| Report | Deterministic processing → coordinator | Collation result | Provisional report. What the coordinator has collated against the actual artifacts becomes the final report |
+## Stage composition and templates
 
-At the design stage, several independent views may be run in parallel as needed. Proposals are produced in independent contexts that do not see each other's conclusions, and are reconciled at an aggregation step. Parallelizable work packages flow in parallel per layer, and locks are subdivided to the thread/session level rather than the whole process.
+The stage sequence is a template chosen by the kind of work:
 
-## Edges and remands
+- Investigation: plan → research questions (parallel) → synthesize → verify
+- Implementation, review, operation, document: plan → work packages (parallel) → verify
+- A small implementation skips the planning stage and builds a single work package directly from the contract
 
-The forward path is Intake → Organization → Design → Implementation → Fast check → Acceptance check → Review → Final collation → (Approval) → Sending → Closure → Report.
+The planning stage writes the plan document and `responsibility.json` (each work package's write scope and the paths its artifacts may touch). Work packages are normalized, and packages whose declared write scopes overlap are coalesced into one before anything runs — a deterministic guard against parallel writes colliding. On rounds after a failed verification, planning receives the previous plan and the open issues as material.
 
-A remand goes to the owner of the failure.
+## Verification and the issue ledger
 
-| Remand reason classification | Meaning | Main destination |
-|---|---|---|
-| Mismatch with the specification | The artifact does not match the specification or acceptance conditions | Implementation |
-| Error in the tests themselves | The acceptance tests are wrong | Design |
-| Implementation defect | A defect in the implementation | Implementation |
-| Out-of-scope change | A range that was not requested was changed | Implementation |
-| Deficient handoff | Handover information is missing or in the wrong format | The stage that wrote the handoff |
+The verifier seat receives only the artifact references and the frozen acceptance criteria, and returns structured JSON (`result` plus a list of `findings`, each with a reason and subjects). If the verifier's reply is not structured, or the seat itself fails, that is recorded as a finding in its own right (`unstructured_verification` / `verifier_seat_failed`) — never as a pass.
 
-Escalation rules:
+Findings are recorded in the issue ledger. An issue's key is a fingerprint (SHA-256) of its reason and its sorted subjects: the same finding raised again increments the same issue's attempt count instead of creating a new issue. A passing round resolves every open issue, but the attempt history stays in the record; a partial pass never resets an attempt count.
 
-- A remand is returned to its owner with a **failure fingerprint** (which stage, which reason classification).
-- If the same fingerprint recurs after having been returned to its owner once (that is, no progress), it is raised one level: to design as a design problem, to organization as a planning problem, and so on.
-- When it reaches adjudication, it is interrupted as "awaiting adjudication" and raised to the coordinator. Escalation advances using the identity of failure fingerprints as its yardstick.
+Escalation is a deterministic ladder. At 1 attempt the issue goes back to rework (dispatch); at 2 or more attempts below the cap it goes back to re-planning; at the cap (default `max_issue_attempts=5`) it goes to a host decision. Independently, consecutive rounds in which the number of open issues does not decrease (default `no_progress_limit=3`), the round cap (default `max_rounds=8`), and any budget excess each lead to a host decision or a stop.
 
-The review receives the previous remand's points (as the starting point for judging whether they were fixed). What is passed is limited to facts. The only thing treated as evidence is the collation result against the actual artifacts.
+## Interrupts: approval and host decisions
 
-In addition, before implementation starts, there is a step that runs the acceptance tests against the pre-change state and confirms they fail. A test suite that passes entirely is returned to design as tests that cannot detect specification errors. A specification item covered only by tests that look at structure alone is likewise returned to design (each item needs at least one test that checks behavior).
+There are two kinds of interrupt:
 
-When the artifact declaration and the collation against the actual artifacts disagree, the case is treated as a remand. If a reasoned dissent has been raised by the declaring side, it goes to design; otherwise it goes to implementation.
+- **Approval.** When the contract's `approvals_required` is non-empty, the unit stops after planning and before any work runs. The pending item has a stable identifier (`APV-` plus a hash of the unit and the contract hash) and two options, `approve` / `deny`. A denial closes the unit as aborted, with a result record (`result.json`).
+- **Host decision.** Reached at the top of the escalation ladder, on no-progress rounds, or at the round cap. The options are `continue`, `design`, `organize` and `abort`, presented with the identifier and reason of the issue that triggered the decision. `abort` closes the unit as aborted; the other options return to work, with the triggering issue's attempt count restarted at 1 — an explicit act of the host, distinct from any reset by a partial pass, which never happens.
 
-```mermaid
-flowchart LR
-    A[Intake] --> B[Organization]
-    B --> C[Design]
-    C --> D[Implementation]
-    D --> E[Fast check]
-    E --> F[Acceptance check]
-    F --> G[Review]
-    G -->|pass| H[Final collation]
-    G -->|remand: with reason classification| D
-    G -->|error in the tests themselves| C
-    H --> I{Approval required?}
-    I -->|yes| J[Approval<br/>halted by interrupt]
-    J -->|approved| K[Sending]
-    I -->|no| L
-    K --> L[Closure]
-    L --> M[Report]
-    D -.->|dissent| N[Adjudication<br/>halted by interrupt]
-    N -.->|adjudication returns to state| D
-```
+Both replies pass through strict parsing (`parse_decision`): the reply must be a mapping, its identifier must equal the pending item's exactly, the decision value must be in the typed option set, and a note must be a string. If any of these fails, the reply is not consumed; the unit pauses with the reason `invalid_host_decision` and the pending item stays pending.
 
-## Dissent and approval (interrupts)
+## Budgets and stops
 
-### Dissent
+The budget is built from the contract's `budget` and is checked at every routing decision. If any dimension (tokens, seat calls, wall time, artifact bytes) is exceeded, the unit proceeds to the stop stage. The stop stage writes `stop_report.json` — unit, stage, round, stop reason, open issues, budget used, pending decision, artifact references — and leaves the unit paused. Stop reasons are coded: `contract_hash_mismatch`, `budget_exceeded:<dimension>`, `planner_seat_failed`, `synthesis_seat_failed`, `invalid_host_decision`, `no_pending_decision`, and others.
 
-When the implementation seat judges that something "cannot be solved" or "a premise has collapsed", returning a structured dissent is part of the stage's contract. Dissent is handled as an interrupt, and implementation resumes only after the adjudication returns to the state. Adjudication is performed by the coordinator, who raises it to the approver as needed.
+## Checkpoints and resume
 
-### Approval
-
-An approval stage is placed immediately before external sending, charges, and irreversible operations, and the graph is halted using the graph execution's interrupt mechanism.
-
-- Approval is performed by the approver (human) only. The coordinator relays questions and performs collation.
-- Because the halt is saved in a checkpoint, execution can resume from the same point days later, or after a process restart.
-- Implementation note: a stage containing an interrupt is re-executed from the beginning of that stage on resume. Therefore, in the approval stage, no processing with side effects is placed before the interrupt.
-
-Approval requirement is decided by declaration, in the intake stage. The request may carry an `approval_declaration` fence containing JSON of the form `{"operations": [{"kind": ..., "destination": ...}, ...], "items": [...]}`. Operation kinds are normalized through an exact-match alias table (English and Japanese names are both aliases) into `external_send`, `charge`, `delete`, `irreversible`, or `internal`. Only operations whose normalized kind is in the configured approval-required set (by default the first four) require approval, and each such operation records its destination; a required operation without a destination is recorded as a problem while approval remains required. A request with no declaration requires no approval. A declaration that is present but malformed (invalid JSON, multiple blocks, a non-list `operations`), or that names an operation kind outside the vocabulary, fails closed: approval is required and the problem is recorded. Prose wording elsewhere in the request plays no part in this decision. The approval interrupt's payload carries the declared operations and their destinations, so the approver judges the declared content.
-
-Replies are consumed by identifier. An approval or adjudication reply is applied only when it explicitly names the pending item's stable identifier and the identifier matches the pending record; a reply with no identifier, or with a different identifier, is not consumed and the pending item stays pending. This applies to free-form adjudication replies as well as to token-form replies. When you answer an adjudication or approval prompt, always include the identifier shown in the prompt.
-
-
-### Arrival conditions and the item gate
-
-The aim fixed at the organization stage is converted into per-item arrival conditions (acceptance items). Items are read from structured places only: the `items` field of the approval declaration, an `acceptance_items` / `items` fence, or the list under an acceptance / arrival-conditions heading in the request. Free prose is never split into items mechanically. At closure, each item is collated against facts: an item that declares evidence kinds or paths is judged by their existence and hash match; an item without declared evidence is judged by a passing final check together with at least one resolved artifact. The item gate then decides the closure result: every item reached plus a passing final check gives `pass`; no artifacts or evidence at all, or a failed unit with nothing reached, gives `fail`; any other shortfall gives `partial`. When no items exist, the gate makes no decision and the stage result stands. The per-item verdicts and their bases are recorded in the closure record as the acceptance gate, alongside the stage's own result.
-
-### Review findings wired into implementation requests
-
-When review remands a unit, the next implementation request carries one block containing the findings themselves (what, why, how to fix, and the recorded problems), the path of the review document, and the path of the design document, headed by the rule that the fix scope is those findings only. The review stage likewise receives explicit references handed over from the evidence stages — the plan, design, tests, acceptance log, and coverage references held in state — so its input is the actual record, and the change-size of an edit plays no part in whether a remand happens.
-
-### Unchanged round trips and escalation
-
-Each implementation round snapshots the hashes of its artifacts. A round whose artifacts are identical to the previous round is recorded as an unchanged round trip (`live_unchanged`) and enters the remand history, so a failure fingerprint is computed for it and the ordinary escalation ladder applies: the normalized set of unchanged subjects is fingerprinted, and a repeat of the same unchanged fingerprint raises the failure one level, up to adjudication.
+Each unit has its own SQLite checkpoint file (`units/<unit-id>/checkpoints.sqlite`), with the unit ID as the thread ID. There are two resume paths: `resume` with a decision for an interrupt, and `resume_without_decision` for recovery after a crash. Checkpoints are valid across processes: a unit interrupted in one process can be resumed in another from the checkpoint alone. The pending decision is read from the checkpoint state; `pending-decision.json` is a mirror for the host to read.
 
 ## State transition diagram
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Intake
-    Intake --> Organization
-    Organization --> Design
-    Design --> Implementation
-    Implementation --> Verifying: fast check and acceptance check
-    Verifying --> Review
-    Review --> Implementation: remand (implementation-caused)
-    Review --> Design: remand (design- or test-caused)
-    Review --> FinalCollation: pass
-    Implementation --> AwaitingAdjudication: dissent
-    AwaitingAdjudication --> Implementation: adjudication applied
-    FinalCollation --> AwaitingApproval: approval-required operation present
-    FinalCollation --> Closure: no approval required
-    AwaitingApproval --> Sending: approved
-    AwaitingApproval --> Closure: denied (nothing is sent)
-    Sending --> Closure
-    Closure --> Report
-    Report --> [*]
+    [*] --> intake
+    intake --> plan: contract frozen
+    intake --> stop: hash mismatch
+    plan --> approval_gate: plan and responsibility record
+    plan --> stop: planner seat failed / budget exceeded
+    approval_gate --> dispatch: approved, or no approval required
+    approval_gate --> close: denied (closed as aborted)
+    approval_gate --> stop: invalid reply
+    dispatch --> work_package: implementation and review kinds
+    dispatch --> research_question: investigation kind
+    work_package --> package_join
+    research_question --> synthesize
+    package_join --> verify
+    synthesize --> verify
+    synthesize --> stop: synthesis seat failed
+    verify --> close: pass
+    verify --> dispatch: issues, rework
+    verify --> plan: issues, re-plan
+    verify --> host_decision: top of ladder / no progress / round cap
+    host_decision --> dispatch: continue, design, organize
+    host_decision --> close: abort
+    host_decision --> stop: invalid reply
+    close --> [*]
+    stop --> [*]
 ```
-
-## Checkpoints and resume
-
-- The state is checkpoint-saved at each stage. If the process or the execution environment goes down, incomplete units are picked up from their checkpoints after restart and resumed from the stage following the last completed one.
-- Resume defaults to continuing the checkpoint of the original execution thread. Only when that is not usable is the work re-established as a new unit, with the reason recorded.
-- If a seat's session is lost, the seat is rebuilt from that stage's checkpoint and the stage is re-executed. Because stage inputs remain in files, rebuilding the seat lets the work continue as it was.
-- When resuming a diff-based design, the latest design of the resume source is copied as the seed, and the seat edits it. The proportion of editing is recorded, so it can later be judged whether the work was rebuilt from scratch or advanced by diff.
-
-
-### Resume target selection and code reload
-
-The resume target is decided from two sources only: the unit's identity record (stored in the unit directory) and its checkpoint state. A probe of the checkpoint is accepted only for the live states `live` and `interrupted`; a rejected or refused probe result, a probe exception, and any unknown state all start the work as new, with the reason recorded. When several candidates qualify, they are scored deterministically on identity evidence (an existing identity record over an inferred one, thread and unit identifier matches, checkpoint database match, request path match); the strongest candidate wins, and an unbreakable tie returns `undecided` — nothing is resumed and the competing plan is recorded. A continuation plan carries explicit steps — confirm identity, probe the checkpoint, reload any code the unit itself rewrote, resume, then close after the reload — and sets the flag that code reload happens before closure.
-
-## Reuse of stage results
-
-Artifacts of accepted stages can be registered in a ledger under a key (unit type, stage, input identity) and reused by later units. The reuse judgment is a three-point collation: the artifact exists, its hash matches, and it has been accepted. Reuse happens only when all three points are in place; otherwise the stage is executed. A stage passed by reuse leaves a record that it was reused, so the proportion of work where reuse is effective can be measured (see [Operations](operations.en.md)).

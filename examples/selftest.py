@@ -1,293 +1,160 @@
-#!/usr/bin/env python3
-"""Self-test for the reference implementation's protocol machinery.
+"""Protocol-level checks for the v5 kernel's deterministic surface.
 
-Covers, with mock seats only (no external service):
-
-* the fixed reason vocabulary (unmapped classes raise),
-* approval reply parsing (denial wins, ambiguity denies, id mismatch is
-  never consent),
-* triage fence parsing,
-* handoff and objection validation (references must resolve and hash),
-* change-plan structure validation (no changed-lines gate) and coverage,
-* stage-ledger reuse verification,
-* failure routing escalation,
-* a full ``agent_server.turn`` cycle: new unit -> approval stop -> a
-  wrong-id reply is refused -> the matching APPROVE resumes -> the unit
-  completes.
-
-For the graph-level end-to-end run see ``minimal_run.py``.
+These checks exercise the parts that do not need a graph run: contract
+freezing, the host gateway, host-decision strictness, the issue ledger,
+budgets, the seat plan, the artifact store, usage normalization, and the
+playbook.  Run from the repository root:
 
     python examples/selftest.py
-"""
 
+Ends with ``SELFTEST OK: all checks passed`` on success.
+"""
 from __future__ import annotations
 
-import hashlib
-import json
 import sys
 import tempfile
-import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from config import OrchestratorConfig, set_config  # noqa: E402
+from orchestrator_v5 import ledger  # noqa: E402
+from orchestrator_v5.budget import exceeded  # noqa: E402
+from orchestrator_v5.classification import classify_work_kind  # noqa: E402
+from orchestrator_v5.contracts import make_contract, verify_contract_hash  # noqa: E402
+from orchestrator_v5.host import HostGateway  # noqa: E402
+from orchestrator_v5.knowledge import Playbook  # noqa: E402
+from orchestrator_v5.models import SeatResult, normalize_usage  # noqa: E402
+from orchestrator_v5.seat_plan import load_seat_plan  # noqa: E402
+from orchestrator_v5.store import ArtifactStore  # noqa: E402
 
-FAILURES: list[str] = []
+CHECKS = []
 
 
-def check(name: str, cond: bool, detail: str = "") -> None:
-    print(f"{'PASS' if cond else 'FAIL'}: {name}" + (f" ({detail})" if detail and not cond else ""))
-    if not cond:
-        FAILURES.append(name)
+def check(name):
+    def deco(fn):
+        CHECKS.append((name, fn))
+        return fn
+    return deco
 
 
-def sha(p: Path) -> str:
-    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+@check("contract is frozen and mutation breaks the hash")
+def _():
+    contract, digest = make_contract(
+        request_text="fix the bug", goal="fix", acceptance_criteria=["tests pass"])
+    assert verify_contract_hash(contract, digest)
+    mutated = dict(contract)
+    mutated["goal"] = "something else"
+    assert not verify_contract_hash(mutated, digest)
+
+
+@check("gateway asks for missing goal / acceptance criteria instead of starting")
+def _():
+    result = HostGateway().submit({"request_text": "do something"})
+    assert not result.ok
+    fields = {q["field"] for q in result.questions}
+    assert "goal" in fields and "acceptance_criteria" in fields
+
+
+@check("host decisions are consumed only on exact id and allowed value")
+def _():
+    gw = HostGateway()
+    assert gw.parse_decision({"id": "D1", "decision": "continue"}, "D1") is not None
+    assert gw.parse_decision({"id": "D2", "decision": "continue"}, "D1") is None
+    assert gw.parse_decision({"id": "D1", "decision": "bogus"}, "D1") is None
+    assert gw.parse_decision({"id": "D1", "decision": "continue"}, "D1",
+                             allowed=("abort",)) is None
+    assert gw.parse_decision("continue", "D1") is None
+
+
+@check("issue attempts are never reset by a partial pass and escalate in order")
+def _():
+    issues = {}
+    for rnd in (1, 2, 3, 4, 5):
+        issues, _fp, rec = ledger.record_failure(issues, "spec_mismatch", ["p1"], rnd)
+    assert rec["attempts"] == 5
+    assert ledger.escalation_target(1) == "work"
+    assert ledger.escalation_target(2) == "plan"
+    assert ledger.escalation_target(5) == "host_decision"
+    assert ledger.unresolved_count(issues) == 1
+
+
+@check("budget excess is detected per dimension")
+def _():
+    over = exceeded({"max_tokens": 100, "max_seat_calls": 2,
+                     "max_artifact_bytes": 10, "max_wall_seconds": 5},
+                    {"tokens": 101, "seat_calls": 1, "artifact_bytes": 0},
+                    started_at=0, now=1)
+    assert over == ["tokens"]
+
+
+@check("seat plan is fixed and covers every role")
+def _():
+    plan = load_seat_plan()
+    assert set(plan) == {"planner", "implementer", "verifier", "researcher", "distiller"}
+
+
+@check("classification selects templates deterministically (both languages)")
+def _():
+    assert classify_work_kind("市場について調査して") == "investigation"
+    assert classify_work_kind("please investigate the market") == "investigation"
+    assert classify_work_kind("バグを修正して") == "implementation"
+    assert classify_work_kind("コードをレビューして") == "review"
+
+
+@check("artifact store verifies hashes and refuses paths that escape the unit root")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        store = ArtifactStore(Path(td))
+        ref = store.write_json("nested/a.json", {"x": 1})
+        assert store.read_json(ref) == {"x": 1}
+        assert store.verify(ref)
+        Path(ref["path"]).write_text("tampered", encoding="utf-8")
+        assert not store.verify(ref)
+        try:
+            store.write_text("../escape.txt", "bad")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("escape was not refused")
+
+
+@check("driver usage vocabularies are normalized and the total is counted once")
+def _():
+    raw = {"totalTokens": 1000, "inputTokens": 900, "outputTokens": 100}
+    assert normalize_usage(raw) == {"total": 1000, "input": 900, "output": 100}
+    assert SeatResult(usage=dict(raw)).total_tokens() == 1000
+    assert SeatResult(usage={"total": 5}).total_tokens() == 5
+    assert SeatResult(usage={"input": 3, "output": 2}).total_tokens() == 5
+
+
+@check("playbook: candidates are inert until promoted, and retire removes them")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        pb = Playbook(Path(td) / "playbook.json")
+        entry = pb.add_candidate(condition="c", action="a", reason="r",
+                                 evidence_refs=["e"], work_kinds=["implementation"])
+        assert pb.active() == []
+        assert pb.promote(entry["id"], evidence_ref="e2")
+        assert len(pb.select("implementation")) == 1
+        assert pb.select("review") == []
+        assert pb.retire(entry["id"], "obsolete")
+        assert pb.select("implementation") == []
 
 
 def main() -> int:
-    work = Path(tempfile.mkdtemp(prefix="orchestrator-selftest-"))
-    cfg = OrchestratorConfig(base_dir=work / "data")
-    cfg.fast_check_command = (sys.executable, "-m", "unittest", "{test_module}")
-    set_config(cfg)
-
-    import flow
-    import graph
-    import interrupts
-    import seats
-
-    # -- reason vocabulary ---------------------------------------------------
-    check("classify_reason maps known class",
-          graph.classify_reason("tests_failed") == "impl_bug")
-    check("classify_reason declared category wins",
-          graph.classify_reason("tests_failed", "spec_mismatch") == "spec_mismatch")
-    try:
-        graph.classify_reason("no_such_class")
-        check("classify_reason unmapped raises", False)
-    except ValueError:
-        check("classify_reason unmapped raises", True)
-
-    # -- approval parsing ------------------------------------------------------
-    check("parse_decision approve", graph.parse_decision("yes, go ahead") == "approved")
-    check("parse_decision denial wins",
-          graph.parse_decision("yes but no, stop") == "denied")
-    check("parse_decision ambiguity denies",
-          graph.parse_decision("maybe later") == "denied")
-    check("needs_approval free-text send wording alone",
-          not graph.needs_approval("please send the summary", cfg))
-    check("needs_approval declared external_send",
-          graph.needs_approval(
-              'do the work\n\n```approval_declaration\n'
-              '{"operations": [{"kind": "external_send", '
-              '"destination": "requester"}]}\n```\n', cfg))
-    check("needs_approval declared internal only",
-          not graph.needs_approval(
-              'do the work\n\n```approval_declaration\n'
-              '{"operations": [{"kind": "internal"}]}\n```\n', cfg))
-    check("needs_approval plain order",
-          not graph.needs_approval("write a module", cfg))
-    check("config approval declaration defaults",
-          cfg.approval_required_operations
-          == ("external_send", "charge", "delete", "irreversible")
-          and cfg.approval_operation_aliases == {}
-          and cfg.approval_declaration_fence == "approval_declaration")
-    aid = "APR-unit-1-1"
-    check("parse_resume matching id",
-          graph.parse_resume(f"APPROVE {aid}", aid, cfg) == "approved")
-    check("parse_resume mismatched id is invalid",
-          graph.parse_resume("APPROVE APR-other-9-9", aid, cfg) == "invalid")
-    check("parse_resume dict mismatch is invalid",
-          graph.parse_resume({"decision": "approve", "approval_id": "APR-x"},
-                             aid, cfg) == "invalid")
-
-    # -- triage ----------------------------------------------------------------
-    triage, problems = graph.parse_triage(
-        'plan\n```triage\n{"unit_type": "feature", "ambiguity": "high"}\n```\n')
-    check("parse_triage valid fence",
-          triage["unit_type"] == "feature" and triage["ambiguity"] == "high"
-          and not problems)
-    _t, problems = graph.parse_triage(
-        '```triage\n{"unit_type": "feature", "bogus": 1}\n```')
-    check("parse_triage rejects unknown keys", bool(problems))
-
-    # -- handoff validation ------------------------------------------------------
-    order = work / "ORDER.md"
-    order.write_text("the order", encoding="utf-8")
-    good = {
-        "assumptions": [{"path": str(order), "sha256": sha(order)}],
-        "rejected_alternatives": [{"name": "x"}],
-        "sticking_points": {"none": True, "reason": "nothing"},
-    }
-    check("validate_handoff accepts valid", graph.validate_handoff(good, work) == [])
-    bad = json.loads(json.dumps(good))
-    bad["assumptions"][0]["sha256"] = "0" * 64
-    check("validate_handoff catches sha mismatch",
-          any("sha256 mismatch" in p for p in graph.validate_handoff(bad, work)))
-    bad2 = json.loads(json.dumps(good))
-    bad2["sticking_points"] = {"none": True, "reason": "  "}
-    check("validate_handoff catches reason-less none",
-          bool(graph.validate_handoff(bad2, work)))
-    bad3 = json.loads(json.dumps(good))
-    bad3["assumptions"] = []
-    check("validate_handoff catches empty list",
-          bool(graph.validate_handoff(bad3, work)))
-
-    # -- objection validation ----------------------------------------------------
-    obj = {"target": "tests", "claim": "the test contradicts the order",
-           "requested_ruling": "send back to design",
-           "evidence": [{"path": str(order), "sha256": sha(order)}]}
-    check("validate_objection accepts valid",
-          graph.validate_objection(obj, work) == [])
-    obj_bad = json.loads(json.dumps(obj))
-    obj_bad["evidence"][0]["sha256"] = "f" * 64
-    check("validate_objection catches evidence mismatch",
-          bool(graph.validate_objection(obj_bad, work)))
-
-    # -- change plan / coverage ---------------------------------------------------
-    check("change plan absent, small change",
-          graph.check_change_plan(None, 10, threshold=100) == [])
-    check("change plan absent, large change (no size gate)",
-          graph.check_change_plan(None, 500, threshold=100) == [])
-    plan = {"steps": [{"summary": "a", "paths": ["/x"]},
-                      {"summary": "b", "paths": ["/y"]}]}
-    check("change plan accepts two steps",
-          graph.check_change_plan(plan, 500, threshold=100) == [])
-    check("change plan rejects malformed plan",
-          bool(graph.check_change_plan({"steps": []}, 500, threshold=100)))
-    test_file = work / "test_unit.py"
-    test_file.write_text(
-        "import unittest\n\n\nclass T(unittest.TestCase):\n"
-        "    def test_a(self):\n        pass\n"
-        "    def test_b(self):\n        pass\n", encoding="utf-8")
-    cov = graph.check_coverage(
-        {"items": [{"spec": "s1", "tests": ["test_a"]}]}, test_file)
-    check("coverage ok with unmapped noted",
-          cov["status"] == "ok" and "test_b" in cov["unmapped_tests"])
-    cov = graph.check_coverage(
-        {"items": [{"spec": "s1", "tests": ["test_nope"]}]}, test_file)
-    check("coverage catches unknown test", cov["status"] == "invalid")
-
-    # -- stage ledger reuse ---------------------------------------------------------
-    ledger = flow.StageLedger(work / "ledger.jsonl")
-    artifact = work / "design.md"
-    artifact.write_text("design v1", encoding="utf-8")
-    ledger.record("key1", unit="u1", thread="t1", stage="design",
-                  outputs=[{"path": str(artifact), "sha256": sha(artifact),
-                            "role": "design"}])
-    ledger.accept([{"path": str(artifact), "sha256": sha(artifact)}], unit="u1")
-    accepted, rejected = flow.verify_reuse(
-        [{"path": str(artifact), "sha256": sha(artifact), "role": "design"}],
-        ledger)
-    check("verify_reuse accepts recorded+accepted", len(accepted) == 1)
-    old_sha = sha(artifact)
-    artifact.write_text("design v2", encoding="utf-8")
-    accepted, rejected = flow.verify_reuse(
-        [{"path": str(artifact), "sha256": old_sha, "role": "design"}],
-        ledger)
-    check("verify_reuse rejects tampered file",
-          not accepted and rejected and rejected[0]["reason"] == "sha256_mismatch")
-    accepted, rejected = flow.verify_reuse(
-        [{"path": str(artifact), "sha256": sha(artifact), "role": "design"}],
-        ledger)
-    check("verify_reuse rejects never-accepted content",
-          not accepted and rejected and rejected[0]["reason"] == "not_accepted")
-
-    # -- failure routing ---------------------------------------------------------
-    routed = flow.route_failure("impl_bug", ["tests_failed"], history=[])
-    check("route_failure first time goes to owner",
-          routed["next"] == "implement" and not routed["escalated"])
-    fp = flow.failure_fingerprint("impl_bug", ["tests_failed"])
-    routed2 = flow.route_failure(
-        "impl_bug", ["tests_failed"],
-        history=[{"fingerprint": fp, "sent_to": "implement"}])
-    check("route_failure same failure escalates one rung",
-          routed2["next"] == "design" and routed2["escalated"])
-
-    # -- mock seat round trip -------------------------------------------------------
-    def handler(seat_name, cwd, prompt):
-        return f"reply:{prompt}"
-
-    res = seats.run_seat("designer", work, "hello", mock_handler=handler)
-    check("mock seat round trip", res["ok"] and res["text"] == "reply:hello")
-
-    # -- adjudication reply parsing ---------------------------------------------------
-    payload = {"adjudication_id": "RUL-abc123"}
-    parsed = interrupts.parse_adjudication_reply(
-        "ADJUDICATE RUL-abc123 design", payload)
-    check("adjudication token parses",
-          parsed is not None and parsed["decision"] == "design")
-    check("adjudication wrong id refused",
-          interrupts.parse_adjudication_reply(
-              "ADJUDICATE RUL-other design", payload) is None)
-    check("adjudication free text without id not consumed",
-          interrupts.parse_adjudication_reply(
-              "Ruling: back to design", payload) is None)
-    free = interrupts.parse_adjudication_reply(
-        "Ruling: RUL-abc123 back to design", payload)
-    check("adjudication free text naming the id parses",
-          free is not None and free["decision"] == "design")
-
-    # -- accounting / residual ownership (closure wiring) ----------------------
-    import accounting
-    import self_improvement
-    summary = accounting.summarize_time_accounting([
-        {"stage": "implement", "kind": "start", "t": 0.0},
-        {"stage": "implement", "kind": "end", "t": 5.0},
-        {"stage": "implement", "kind": "rejection", "reason": "impl_bug"},
-        {"stage": "implement", "kind": "start", "t": 5.0},
-        {"stage": "implement", "kind": "end", "t": 8.0},
-    ])
-    check("accounting summarises segments and rework",
-          summary["total_seconds"] == 8.0
-          and summary["rejections"]["total"] == 1
-          and summary["rework"]["seconds"] == 3.0)
-    audit = self_improvement.audit_residual_ownership(
-        [{"owner": "implementer"}, {"reason": "no owner yet"}])
-    check("residual ownership audit flags ownerless items",
-          audit["unowned_count"] == 1 and not audit["ok"])
-
-    # -- full turn cycle through the agent server --------------------------------------
-    import agent_server
-    import minimal_run as mr
-    from runner import RunContext, create_run_skeleton
-
-    run_dir = work / "run"
-    create_run_skeleton(run_dir)
-    agent_data = cfg.base_dir / "agent"
-    agent_data.mkdir(parents=True, exist_ok=True)
-    (agent_data / "current_run").write_text(str(run_dir) + "\n", encoding="utf-8")
-
-    scripted = mr.ScriptedSeats()
-    real_run_graph = agent_server.run_graph
-
-    def patched(unit_dir, order_path, order_text, thread, init,
-                resume_value=None, **kw):
-        return real_run_graph(unit_dir, order_path, order_text, thread, init,
-                              resume_value=resume_value,
-                              mock_handler=scripted, **kw)
-
-    agent_server.run_graph = patched
-    try:
-        out1 = agent_server.turn("sess-1", mr.ORDER)
-        check("turn starts unit and stops at approval",
-              out1.get("status") == "interrupted" and bool(out1.get("approval")),
-              str(out1)[:200])
-        pending_id = (out1.get("approval") or {}).get("approval_id")
-        out2 = agent_server.turn("sess-1", "APPROVE APR-wrong-0-0")
-        check("turn refuses a wrong approval id",
-              out2.get("status") == "refused", str(out2)[:200])
-        out3 = agent_server.turn("sess-1", f"APPROVE {pending_id}")
-        check("turn resumes on the matching id and completes",
-              out3.get("status") == "completed" and out3.get("result") == "pass",
-              str(out3)[:200])
-    finally:
-        agent_server.run_graph = real_run_graph
-
-    print()
-    if FAILURES:
-        print(f"SELFTEST FAILED: {len(FAILURES)} check(s): {FAILURES}")
+    failed = 0
+    for name, fn in CHECKS:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 - report and continue
+            failed += 1
+            print(f"FAIL: {name}: {type(exc).__name__}: {exc}")
+        else:
+            print(f"ok: {name}")
+    if failed:
+        print(f"SELFTEST FAILED: {failed} of {len(CHECKS)} checks failed")
         return 1
     print("SELFTEST OK: all checks passed")
     return 0

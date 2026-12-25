@@ -1,6 +1,36 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 1.0.0 (unreleased)
+
+The kernel is replaced with a new, thinner core (`orchestrator_v5/`). The previous implementation under `src/` is removed; mechanisms that existed only there are retired with it rather than carried over. The design documents were rewritten to describe the new kernel.
+
+### Added
+
+- Frozen contracts: an order is normalized and frozen into a contract with a content hash; intake refuses to start when the hash no longer matches, and missing goal or acceptance criteria returns questions instead of starting
+- Contract-listed approvals: operations named in the contract's `approvals_required` stop at an approval interrupt after planning and before any work runs; replies are consumed only on an exact identifier match and a typed option, and invalid replies stop the unit safely with a stop report
+- Issue ledger: verification findings are keyed by a stable fingerprint; attempt counts are never reset by a partial pass; escalation is deterministic (rework, re-plan, host decision), with no-progress rounds, a round cap, and per-unit budgets as independent stops
+- Per-unit budgets (tokens, seat calls, wall time, artifact bytes, rounds) that pause the unit and write `stop_report.json` when exceeded
+- Artifact store: state carries IDs, hashes, counters and short references; bodies are stored with SHA-256 references that are re-verified on read, and paths cannot escape the unit directory
+- Fixed seat plan: the model for each role is fixed by a validated seat plan; intake classification is deterministic keyword rules (Japanese and English) that select a workflow template, never a model
+- Work templates per kind: investigation fans out to parallel research and synthesizes; implementation and review run parallel work packages whose write scopes are validated, with overlapping scopes coalesced before anything runs; small implementations skip the planning step
+- Heartbeat-based liveness: every stage writes a heartbeat file; the watchdog judges staleness from the files, never from a running flag alone
+- Playbook capture at close: unresolved issues become knowledge candidates at closure; a candidate is inert until a caller explicitly promotes it (the promotion and its reason are recorded, with an evidence reference appended when one is supplied); at most three relevant entries are injected into a later unit's planning
+- Per-unit SQLite checkpoints: a unit interrupted in one process resumes in another from the checkpoint alone
+- Usage normalization: seat-driver usage vocabularies (for example camelCase `totalTokens`) are normalized at the adapter boundary, and the token total prefers the explicit total — never the total plus its parts
+- Offline evaluation harness (`python -m orchestrator_v5 eval`) with five deterministic cases, run as part of the regression gate (`scripts/run_v5_gate.sh` / `.ps1`)
+
+### Changed
+
+- Foundation pinned at LangGraph 1.3.5 and langgraph-checkpoint-sqlite 3.2.0 on Python 3.12+ (from 1.3.1 / 3.1.3); PyYAML is no longer a dependency
+- Examples: `examples/config.example.yaml` is replaced by `examples/order.example.json` and `examples/seat_plan.example.json`, both loadable through the real loaders; `examples/minimal_run.py` now runs a full cycle including the approval interrupt and its typed reply; `examples/selftest.py` covers the kernel's deterministic surface including usage normalization
+- CI additionally runs the regression gate (test suite + offline evaluation)
+
+### Removed
+
+- The previous kernel under `src/` and the mechanisms that existed only there: the item gate and closure downgrade, approval by declaration, six-verb judgments, time accounting, fallback chains, the acceptance stage, and the line-count material records
+- Multi-route seat fallback: the new kernel keeps only transient-error retry; route fallback is a deployment concern outside the kernel (see docs/seats-and-roles.md)
+
+## 0.4.0
 
 ### Added
 
